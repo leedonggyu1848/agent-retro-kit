@@ -300,21 +300,7 @@ fn a_stop_requests_one_retrospective_per_prompt() {
 fn stop_and_proposal_use_the_active_worktree() {
     let project = Project::new();
     let main = project.0.path();
-    let git = |args: &[&str]| {
-        stdout(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(main)
-                .output()
-                .unwrap(),
-        )
-    };
+    let git = |args: &[&str]| run_git(main, args);
     git(&["init", "--quiet"]);
     project.write("AGENTS.md", "Main instructions\n");
     git(&["add", "AGENTS.md"]);
@@ -376,6 +362,54 @@ fn stop_and_proposal_use_the_active_worktree() {
         );
         assert_eq!(project.read("AGENTS.md"), "Main instructions\n");
     }
+}
+
+#[test]
+fn stop_uses_the_session_project_from_an_unrelated_directory() {
+    let session = Project::new();
+    run_git(session.0.path(), &["init", "--quiet"]);
+    session.write("AGENTS.md", "Session instructions\n");
+    let scratch = Project::new();
+    let unrelated = Project::new();
+    run_git(unrelated.0.path(), &["init", "--quiet"]);
+    unrelated.write("AGENTS.md", "Unrelated instructions\n");
+    let impostor = Project::new();
+    impostor.write(
+        ".git",
+        &format!("gitdir: {}\n", session.path(".git").display()),
+    );
+    for (prompt, outside) in [
+        ("scratch", &scratch),
+        ("unrelated", &unrelated),
+        ("impostor", &impostor),
+    ] {
+        let cwd = outside.0.path();
+        let response =
+            stdout(session.run_in(cwd, &["hook"], &stop_input(cwd, prompt, false), true));
+        let id = task_id(&response);
+        let copy = stdout(session.run(&["draft", "--task", &id, "AGENTS.md"], ""));
+        assert_eq!(
+            fs::read_to_string(copy.trim_end()).unwrap(),
+            "Session instructions\n"
+        );
+        assert!(!outside.path(".ark").exists());
+    }
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> String {
+    stdout(
+        Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap(),
+    )
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -22,14 +23,24 @@ impl Project {
         let cwd = cwd
             .canonicalize()
             .context("resolve Claude Code working directory")?;
-        let session_root = std::env::var_os("CLAUDE_PROJECT_DIR")
-            .and_then(|path| PathBuf::from(path).canonicalize().ok());
-        let session_root = session_root.as_deref().filter(|root| cwd.starts_with(root));
-        let worktree = cwd
-            .ancestors()
-            .take_while(|path| Some(*path) != session_root)
-            .find(|path| is_checkout(path));
-        Self::open(worktree.or(session_root).unwrap_or(&cwd))
+        let Some(session_root) = std::env::var_os("CLAUDE_PROJECT_DIR") else {
+            let checkout = Checkout::find(&cwd);
+            return Self::open(checkout.map_or(&cwd, |checkout| checkout.root));
+        };
+        let session_root = PathBuf::from(session_root)
+            .canonicalize()
+            .context("resolve CLAUDE_PROJECT_DIR")?;
+        let root = match (Checkout::find(&session_root), Checkout::find(&cwd)) {
+            (Some(session), Some(active))
+                if session.root != active.root
+                    && session.common_dir == active.common_dir
+                    && (session.linked || active.linked) =>
+            {
+                active.root
+            }
+            _ => &session_root,
+        };
+        Self::open(root)
     }
 
     fn open(path: &Path) -> Result<Self> {
@@ -78,26 +89,66 @@ impl Project {
     }
 }
 
-fn is_checkout(root: &Path) -> bool {
-    let git = root.join(".git");
-    let Ok(metadata) = git.symlink_metadata() else {
-        return false;
-    };
-    if metadata.is_dir() {
-        return git.join("HEAD").is_file();
+struct Checkout<'a> {
+    root: &'a Path,
+    common_dir: PathBuf,
+    linked: bool,
+}
+
+impl<'a> Checkout<'a> {
+    fn find(cwd: &'a Path) -> Option<Self> {
+        cwd.ancestors().find_map(Self::at)
     }
-    if !metadata.is_file() {
-        return false;
+
+    fn at(root: &'a Path) -> Option<Self> {
+        let marker = root.join(".git");
+        let metadata = marker.symlink_metadata().ok()?;
+        let git_dir = if metadata.is_dir() {
+            marker.clone()
+        } else {
+            root.join(read_git_path(&marker, b"gitdir: ")?)
+        };
+        if !git_dir.join("HEAD").is_file() {
+            return None;
+        }
+        let (common_dir, linked) = match read_git_path(&git_dir.join("commondir"), b"") {
+            Some(common) => {
+                let backlink = git_dir.join(read_git_path(&git_dir.join("gitdir"), b"")?);
+                if backlink.canonicalize().ok()? != marker.canonicalize().ok()? {
+                    return None;
+                }
+                (git_dir.join(common), true)
+            }
+            None => (git_dir, false),
+        };
+        Some(Self {
+            root,
+            common_dir: common_dir.canonicalize().ok()?,
+            linked,
+        })
     }
-    let Ok(fd) = open(
-        &git,
+}
+
+fn read_git_path(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    let fd = open(
+        file,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    ) else {
-        return false;
-    };
-    let mut prefix = [0; 8];
-    File::from(fd).read_exact(&mut prefix).is_ok() && &prefix == b"gitdir: "
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 8192 {
+        return None;
+    }
+    let mut contents = Vec::new();
+    file.take(8193).read_to_end(&mut contents).ok()?;
+    let path = contents.strip_prefix(prefix)?;
+    let path = path
+        .strip_suffix(b"\r\n")
+        .or_else(|| path.strip_suffix(b"\n"))
+        .unwrap_or(path);
+    (!path.is_empty() && contents.len() <= 8192).then(|| PathBuf::from(OsStr::from_bytes(path)))
 }
 
 pub fn text_file(directory: &Directory, name: impl AsRef<OsStr>) -> Result<String> {

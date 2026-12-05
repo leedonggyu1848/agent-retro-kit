@@ -157,15 +157,26 @@ impl Directory {
     }
 
     pub fn lock(&self) -> Result<File> {
-        let path = self.path.join("lock");
-        let lock = openat(
-            &self.fd,
-            "lock",
-            file_flags() | OFlags::RDWR | OFlags::CREATE,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map(File::from)
-        .with_context(|| format!("open {}", path.display()))?;
+        const NAME: &str = "lock";
+        let path = self.path.join(NAME);
+        let flags = file_flags() | OFlags::RDWR;
+        let open_existing = || openat(&self.fd, NAME, flags, Mode::empty());
+        let fd = match open_existing() {
+            // On macOS, concurrent creation without EXCL can return ENOENT.
+            Err(rustix::io::Errno::NOENT) => match openat(
+                &self.fd,
+                NAME,
+                flags | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Err(rustix::io::Errno::EXIST) => open_existing(),
+                result => result,
+            },
+            result => result,
+        };
+        let lock = fd
+            .map(File::from)
+            .with_context(|| format!("open {}", path.display()))?;
 
         ensure!(
             lock.metadata()?.is_file(),

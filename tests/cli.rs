@@ -226,13 +226,25 @@ fn a_stop_requests_one_retrospective_per_prompt() {
 
 #[test]
 fn concurrent_stop_events_claim_one_retrospective() {
+    const WORKERS: usize = 8;
     let project = Project::new();
-    let (a, b) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| project.stop("concurrent", false));
-        let b = scope.spawn(|| project.stop("concurrent", false));
-        (a.join().unwrap(), b.join().unwrap())
+    let start = std::sync::Barrier::new(WORKERS);
+    let responses = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    project.stop("concurrent", false)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|response| !response.is_empty())
+            .count()
     });
-    assert_ne!(a.is_empty(), b.is_empty());
+    assert_eq!(responses, 1);
 }
 
 #[test]

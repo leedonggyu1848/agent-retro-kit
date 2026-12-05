@@ -22,6 +22,8 @@ pub struct Store {
 
 #[derive(Deserialize, Serialize)]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub session_id: String,
     pub prompt_id: String,
 }
@@ -34,7 +36,11 @@ impl Task {
             self.session_id,
             self.prompt_id
         );
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
+        let namespace = match &self.source {
+            Some(source) => Uuid::new_v5(&Uuid::NAMESPACE_OID, source.as_bytes()),
+            None => Uuid::NAMESPACE_OID,
+        };
+        Uuid::new_v5(&namespace, key.as_bytes())
     }
 }
 
@@ -394,6 +400,7 @@ mod tests {
         };
         let store = Store::open(&project).unwrap();
         let task = Task {
+            source: None,
             session_id: "session".to_owned(),
             prompt_id: "prompt".to_owned(),
         };

@@ -3,6 +3,7 @@ mod hook;
 mod install;
 mod project;
 mod proposals;
+mod retro;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,11 +12,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
+use crate::install::Agent;
 use crate::project::Project;
 use crate::proposals::Store;
 
 #[derive(Parser)]
-#[command(version, about = "Review Claude Code retrospective proposals")]
+#[command(version, about = "Review coding agent retrospective proposals")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -24,7 +26,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(about = "Enable retrospectives for this project")]
-    Init,
+    Init {
+        #[arg(long, value_enum, default_value = "claude")]
+        agent: Agent,
+    },
+    #[command(about = "Print retrospective instructions for the current task")]
+    Retro {
+        /// An optional project-wide task key to suppress repeated delivery
+        #[arg(long)]
+        task_key: Option<String>,
+    },
     #[command(about = "List pending proposals")]
     List,
     #[command(about = "Show a proposal and its diff")]
@@ -34,7 +45,10 @@ enum Command {
     #[command(about = "Reject one pending proposal")]
     Reject { id: Uuid },
     #[command(hide = true)]
-    Hook,
+    Hook {
+        #[arg(long, value_enum, default_value = "claude")]
+        agent: Agent,
+    },
     #[command(hide = true)]
     Draft {
         #[arg(long)]
@@ -62,8 +76,8 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command) -> Result<()> {
-    if matches!(command, Command::Hook) {
-        return hook::run();
+    if let Command::Hook { agent } = command {
+        return hook::run(agent);
     }
     let project = Project::current()?;
     let proposal_store = |id| {
@@ -71,13 +85,14 @@ fn run(command: Command) -> Result<()> {
             .with_context(|| format!("no retrospective state for {id} in this project"))
     };
     match command {
-        Command::Init => install::install(&project),
+        Command::Init { agent } => install::install(&project, agent),
+        Command::Retro { task_key } => retro::print(&project, task_key),
         Command::List => Store::list(&project),
         Command::Show { id } => proposal_store(id)?.show(id),
         Command::Merge { id } => proposal_store(id)?.merge(&project, id),
         Command::Reject { id } => proposal_store(id)?.reject(&project, id),
         Command::Draft { task, path } => proposal_store(task)?.draft(&project, task, &path),
         Command::Submit { id, title, reason } => proposal_store(id)?.submit(id, title, reason),
-        Command::Hook => unreachable!(),
+        Command::Hook { .. } => unreachable!(),
     }
 }

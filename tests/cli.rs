@@ -118,6 +118,10 @@ fn task_id(response: &str) -> String {
     assert_eq!(hook["hookEventName"], "Stop");
     let context = hook["additionalContext"].as_str().unwrap();
     assert!(context.contains("Perform a short retrospective"));
+    context_task_id(context)
+}
+
+fn context_task_id(context: &str) -> String {
     context
         .split_once("draft --task ")
         .unwrap()
@@ -595,4 +599,128 @@ fn merge_recovers_after_the_target_was_replaced() {
     stdout(project.run(&["merge", &id], ""));
     assert_eq!(project.read("AGENTS.md"), edit);
     assert!(stdout(project.run(&["show", &id], "")).contains("[merged]"));
+}
+
+#[test]
+fn portable_retro_creates_a_reviewable_proposal_without_installation() {
+    let project = Project::new();
+    let path = ".agents/skills/release/SKILL.md";
+    project.write(path, "Before release\n");
+    let id = context_task_id(&stdout(
+        project.run(&["retro", "--task-key", "build-7"], ""),
+    ));
+    assert_eq!(
+        stdout(project.run(&["retro", "--task-key", "build-7"], "")),
+        ""
+    );
+    assert_ne!(context_task_id(&stdout(project.run(&["retro"], ""))), id);
+    project.proposal(&id, path, "Run the release check\n", "Release check");
+    assert_eq!(project.read(path), "Before release\n");
+    assert!(stdout(project.run(&["list"], "")).contains(&id));
+    assert!(stdout(project.run(&["show", &id], "")).contains("+Run the release check"));
+    stdout(project.run(&["merge", &id], ""));
+    assert_eq!(project.read(path), "Run the release check\n");
+    assert!(!project.path(".claude/settings.json").exists());
+}
+
+#[test]
+fn codex_stops_claim_one_task_per_turn_and_continue_once() {
+    let project = Project::new();
+    let claude_id = project.task("turn-1");
+    let stop = |turn: &str, active: bool| -> Value {
+        let input = json!({"cwd":project.0.path(),"session_id":"session-1",
+            "hook_event_name":"Stop", "turn_id":turn, "stop_hook_active":active});
+        serde_json::from_str(&stdout(
+            project.run(&["hook", "--agent", "codex"], &input.to_string()),
+        ))
+        .unwrap()
+    };
+    let first = stop("turn-1", false);
+    assert_eq!(first["decision"], "block");
+    let id = context_task_id(first["reason"].as_str().unwrap());
+    assert_ne!(id, claude_id);
+    assert_eq!(stop("turn-1", false), json!({}));
+    assert_eq!(stop("turn-2", true), json!({}));
+    assert_eq!(stop("turn-2", false)["decision"], "block");
+}
+
+#[test]
+fn agy_continues_each_completed_turn_once_in_its_workspace() {
+    let project = Project::new();
+    let other = Project::new();
+    let cwd = other.path("src");
+    fs::create_dir(&cwd).unwrap();
+    let mut input = json!({"conversationId":"session-1","cwd":cwd,
+        "workspacePaths":[project.0.path(), other.0.path()], "executionNum":0,
+        "hookEventName":"Stop", "continuationActive":false, "fullyIdle":true,
+        "lastUserInput":"run the checks","terminationReason":"NO_TOOL_CALL"});
+    let stop = |value: &Value| -> Value {
+        serde_json::from_str(&stdout(
+            project.run(&["hook", "--agent", "agy"], &value.to_string()),
+        ))
+        .unwrap()
+    };
+    for (field, skip) in [
+        ("fullyIdle", json!(false)),
+        ("continuationActive", json!(true)),
+        ("executionNum", json!(1)),
+        ("terminationReason", json!("ERROR")),
+    ] {
+        let mut skipped = input.clone();
+        skipped[field] = skip;
+        assert_eq!(stop(&skipped)["decision"], "allow");
+    }
+    assert!(!other.path(".ark").exists());
+    let first = stop(&input);
+    assert_eq!(first["decision"], "continue");
+    let first_id = context_task_id(first["reason"].as_str().unwrap());
+    let second = stop(&input);
+    assert_ne!(
+        first_id,
+        context_task_id(second["reason"].as_str().unwrap())
+    );
+    input["continuationActive"] = json!(true);
+    assert_eq!(stop(&input)["decision"], "allow");
+    assert!(!project.path(".ark").exists());
+    other.write("GEMINI.md", "Rules\n");
+    other.proposal(&first_id, "GEMINI.md", "Updated rules\n", "Add a check");
+    stdout(other.run(&["reject", &first_id], ""));
+    assert_eq!(other.read("GEMINI.md"), "Rules\n");
+}
+
+#[test]
+fn native_hooks_use_the_configured_project_inside_a_checkout() {
+    let project = Project::new();
+    let root = project.0.path();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let module = project.path("module");
+    let cwd = module.join("src");
+    fs::create_dir_all(&cwd).unwrap();
+    for agent in ["codex", "agy"] {
+        stdout(project.run_in(&module, &["init", "--agent", agent], "y\n", false));
+        let input = if agent == "codex" {
+            json!({"cwd":cwd,"session_id":"session","turn_id":"turn","stop_hook_active":false})
+        } else {
+            json!({"cwd":cwd,"workspacePaths":[cwd],"conversationId":"session",
+                "executionNum":0,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL"})
+        };
+        let response: Value = serde_json::from_str(&stdout(project.run_in(
+            &cwd,
+            &["hook", "--agent", agent],
+            &input.to_string(),
+            false,
+        )))
+        .unwrap();
+        let id = context_task_id(response["reason"].as_str().unwrap());
+        assert!(module.join(".ark/tasks").join(id).exists());
+        assert!(!cwd.join(".ark").exists());
+        assert!(!root.join(".ark").exists());
+    }
 }

@@ -59,7 +59,7 @@ try {
   const license = [join(root, 'LICENSE'), 'LICENSE'];
   pack(staging, 'main', {
     name,
-    description: 'Review and apply Claude Code retrospectives locally',
+    description: 'Review and apply coding agent retrospective proposals locally',
     bin: { ark: 'ark.cjs' },
     engines: { node: '>=20' },
     optionalDependencies: Object.fromEntries(platforms.map(([os, cpu]) => [platformName(os, cpu), version])),

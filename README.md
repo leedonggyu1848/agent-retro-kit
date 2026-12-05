@@ -1,10 +1,10 @@
 # agent-retro-kit
 
-Claude Code에서 작업을 마치면 `ark`가 회고를 요청합니다. Claude가 작업에서 확인한 개선점을 기존 프로젝트 지침이나 스킬의 수정안으로 제출하면, 사용자가 검토한 뒤 한 건씩 적용할 수 있습니다.
+코딩 에이전트가 작업에서 확인한 개선점을 프로젝트 지침이나 스킬의 수정안으로 제출하면, 사용자가 검토한 뒤 한 건씩 적용할 수 있습니다. Claude Code, Codex CLI, Antigravity CLI(`agy`)에서는 작업이 끝날 때 자동으로 회고를 시작합니다. 셸 명령을 실행하고 출력을 읽을 수 있는 다른 에이전트도 `ark retro`로 같은 회고에 참여할 수 있습니다.
 
-## 프로젝트에서 회고 켜기
+## CLI 설치하기
 
-Claude Code 2.1.196 이상과 Node.js 20 이상이 필요합니다. npm 패키지는 Linux 및 macOS의 x64와 arm64를 지원합니다. Linux 바이너리는 glibc 2.35 이상을 사용합니다.
+npm 설치에는 Node.js 20 이상이 필요합니다. npm 패키지는 Linux와 macOS의 x64 및 arm64를 지원합니다. Linux 바이너리는 glibc 2.35 이상을 사용합니다.
 
 npm 게시 전에는 저장소에서 CLI를 빌드합니다. 빌드한 `ark`를 PATH에 있는 디렉터리에 복사합니다.
 
@@ -18,15 +18,31 @@ npm 패키지가 게시되면 실제 npm scope를 지정해 설치합니다.
 npm install -g "@${SCOPE}/agent-retro-kit"
 ```
 
-회고를 켤 프로젝트의 루트에서 다음 명령을 실행합니다.
+## 프로젝트에서 자동 회고 켜기
+
+프로젝트 루트에서 사용하는 에이전트에 맞는 명령을 실행합니다. 표시된 Stop hook을 확인하고 `y`를 입력합니다.
+
+| 에이전트 | 설치 명령 | 확인 방법 |
+| --- | --- | --- |
+| Claude Code 2.1.196 이상 | `ark init` | `.claude/settings.json`에 Stop hook이 등록됩니다. 이미 열려 있는 세션을 다시 시작합니다. |
+| Codex CLI | `ark init --agent codex` | 프로젝트를 신뢰한 뒤 Codex의 `/hooks`에서 `.codex/hooks.json`의 hook을 검토하고 신뢰합니다. |
+| Antigravity CLI | `ark init --agent agy` | `agy`의 `/hooks`에서 `.agents/hooks.json`에 등록된 `ark-retrospective` 그룹을 확인합니다. |
+
+`ark` 설치 경로가 바뀌면 해당 에이전트의 설치 명령을 다시 실행합니다. 이전 경로와 새 경로를 확인하고 갱신을 승인합니다. Codex에서는 변경된 hook도 검토합니다.
+
+## 다른 에이전트에서 회고 시작하기
+
+작업을 마친 에이전트에 다음 지시를 전달합니다. 매 작업에 적용하려면 해당 에이전트가 읽는 프로젝트 지침에 추가합니다.
+
+> 작업을 끝내기 전에 프로젝트 루트에서 `ark retro`를 한 번 실행하고, 출력된 지시에 따라 이 작업을 회고한다. 개선 근거가 있으면 수정안을 제출하고 사용자 검토를 기다린다.
+
+`ark retro`는 별도 설정 없이 현재 디렉터리에 작업을 기록하고 회고 지시를 표준 출력으로 반환합니다. 다른 도구에서 호출할 때는 이 출력을 작업 내용을 알고 있는 에이전트의 대화에 전달합니다. 작업 종료 이벤트를 재전송할 수 있는 도구라면 프로젝트에서 고유한 작업 키를 지정합니다.
 
 ```sh
-ark init
+ark retro --task-key "$TASK_KEY"
 ```
 
-표시된 Stop hook을 확인하고 `y`를 입력합니다. `Retrospectives are active`가 표시되면 Claude Code에서 작업을 시작합니다. Claude Code 세션이 이미 열려 있다면 Claude Code를 다시 시작합니다.
-
-`ark` 설치 경로가 바뀌면 `ark init`을 다시 실행합니다. 표시된 이전 경로와 새 경로를 확인한 뒤 `y`를 입력합니다.
+같은 키로 다시 호출하면 종료 코드 0과 빈 출력이 반환됩니다. 키를 생략하면 호출할 때마다 새 작업을 기록합니다. 증거가 있어 수정안을 제출했을 때만 `ark list`에 제안이 나타납니다.
 
 ## 제안 검토하고 적용하기
 
@@ -47,7 +63,7 @@ ark merge "$PROPOSAL_ID"
 
 오류에 복구 파일 경로가 표시되면 현재 원본과 복구 파일을 확인합니다. 필요한 편집을 보존한 뒤 복구 파일을 다른 위치로 옮기고 제안을 다시 검토합니다.
 
-제안은 프로젝트의 `.ark/`에 저장됩니다. 수정 대상은 이미 존재하는 루트 `CLAUDE.md`, `AGENTS.md`, 또는 `.claude/skills/<이름>/SKILL.md` 한 곳입니다.
+제안은 프로젝트의 `.ark/`에 저장됩니다. 수정 대상은 루트의 `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` 또는 `.agents/skills/<이름>/SKILL.md`, `.claude/skills/<이름>/SKILL.md` 중 이미 존재하는 파일 한 곳입니다.
 
 ## npm 패키지 준비하기
 

@@ -62,31 +62,43 @@ pub fn install(project: &Project) -> Result<()> {
     });
 
     let hooks = object.entry("hooks").or_insert_with(|| json!({}));
-    if already_installed(hooks, &expected, &settings_path)? {
-        println!("Retrospectives are active in {}.", settings_path.display());
-        return Ok(());
-    }
+    let location = find_installed(hooks, &expected, &settings_path)?;
+    if let Some((group, handler)) = location {
+        let entry = &mut hooks["Stop"][group]["hooks"][handler];
+        if *entry == expected {
+            println!("Retrospectives are active in {}.", settings_path.display());
+            return Ok(());
+        }
 
-    let group = json!({ "hooks": [expected] });
-    println!("Add this Stop hook to {}?", settings_path.display());
-    println!("{}", serde_json::to_string_pretty(&group)?);
-    print!("Enable retrospectives? [y/N] ");
+        println!("Update the ark Stop hook in {}?", settings_path.display());
+        println!("From: {}\nTo: {}", entry["command"], expected["command"]);
+        *entry = expected;
+    } else {
+        let group = json!({ "hooks": [expected] });
+        println!("Add this Stop hook to {}?", settings_path.display());
+        println!("{}", serde_json::to_string_pretty(&group)?);
+        hooks
+            .as_object_mut()
+            .expect("validated hooks")
+            .entry("Stop")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("validated Stop hook groups")
+            .push(group);
+    }
+    print!("Save the Stop hook? [y/N] ");
     io::stdout().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        println!("Retrospectives are inactive.");
+        if location.is_some() {
+            println!("Kept the existing Stop hook.");
+        } else {
+            println!("Retrospectives are inactive.");
+        }
         return Ok(());
     }
 
-    let stop = hooks
-        .as_object_mut()
-        .expect("validated hooks")
-        .entry("Stop")
-        .or_insert_with(|| json!([]));
-    stop.as_array_mut()
-        .expect("validated Stop hook groups")
-        .push(group);
     let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
     let directory = project.root.create_child(DIRECTORY)?;
     directory.replace(SETTINGS, original, contents.as_bytes())?;
@@ -94,16 +106,16 @@ pub fn install(project: &Project) -> Result<()> {
     Ok(())
 }
 
-fn already_installed(hooks: &Value, expected: &Value, path: &Path) -> Result<bool> {
+fn find_installed(hooks: &Value, expected: &Value, path: &Path) -> Result<Option<(usize, usize)>> {
     let hooks = hooks
         .as_object()
         .with_context(|| format!("{}: hooks must be an object", path.display()))?;
-    let mut found = false;
+    let mut found = None;
     for (event, groups) in hooks {
         let groups = groups
             .as_array()
             .with_context(|| format!("{}: hooks.{event} must be an array", path.display()))?;
-        for group in groups {
+        for (group_index, group) in groups.iter().enumerate() {
             let matcher = group.get("matcher");
             ensure!(
                 matcher.is_none_or(Value::is_string),
@@ -119,7 +131,7 @@ fn already_installed(hooks: &Value, expected: &Value, path: &Path) -> Result<boo
                         path.display()
                     )
                 })?;
-            for entry in entries {
+            for (handler_index, entry) in entries.iter().enumerate() {
                 if !is_ark(entry, expected) {
                     validate_handler(entry).with_context(|| {
                         format!("{}: invalid hooks.{event} handler {entry}", path.display())
@@ -129,7 +141,11 @@ fn already_installed(hooks: &Value, expected: &Value, path: &Path) -> Result<boo
 
                 let matches_stop =
                     matcher.is_none_or(|value| matches!(value.as_str(), Some("" | "*")));
-                if found || event != "Stop" || !matches_stop || entry != expected {
+                if found.is_some()
+                    || event != "Stop"
+                    || !matches_stop
+                    || !matches_except_launcher(entry, expected)
+                {
                     bail!(
                         "{}: unexpected ark hook in {event} (matcher: {})\nFound: {}\nExpected in Stop: {}",
                         path.display(),
@@ -138,11 +154,23 @@ fn already_installed(hooks: &Value, expected: &Value, path: &Path) -> Result<boo
                         serde_json::to_string_pretty(expected)?,
                     );
                 }
-                found = true;
+                found = Some((group_index, handler_index));
             }
         }
     }
     Ok(found)
+}
+
+fn matches_except_launcher(entry: &Value, expected: &Value) -> bool {
+    let Some(command) = entry["command"].as_str() else {
+        return false;
+    };
+    if !Path::new(command).is_absolute() {
+        return false;
+    }
+    let mut relocated = entry.clone();
+    relocated["command"] = expected["command"].clone();
+    relocated == *expected
 }
 
 fn validate_handler(handler: &Value) -> Result<()> {

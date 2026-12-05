@@ -33,11 +33,28 @@ impl Project {
     }
 
     fn run_in(&self, cwd: &Path, args: &[&str], input: &str, claude: bool) -> Output {
+        self.run_with(
+            Path::new(env!("CARGO_BIN_EXE_ark")),
+            cwd,
+            args,
+            input,
+            claude,
+        )
+    }
+
+    fn run_with(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        args: &[&str],
+        input: &str,
+        claude: bool,
+    ) -> Output {
         let mut stdin = tempfile::tempfile().unwrap();
         stdin.write_all(input.as_bytes()).unwrap();
         stdin.rewind().unwrap();
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ark"));
+        let mut command = Command::new(executable);
         command
             .args(args)
             .current_dir(cwd)
@@ -53,30 +70,11 @@ impl Project {
     fn stop(&self, prompt_id: &str, active: bool) -> String {
         let cwd = self.path("src");
         fs::create_dir_all(&cwd).unwrap();
-        let input = json!({
-            "cwd": cwd,
-            "session_id": "session-1",
-            "prompt_id": prompt_id,
-            "stop_hook_active": active,
-            "hook_event_name": "Stop",
-        });
-        stdout(self.run_in(&cwd, &["hook"], &input.to_string(), true))
+        stdout(self.run_in(&cwd, &["hook"], &stop_input(&cwd, prompt_id, active), true))
     }
 
     fn task(&self, prompt_id: &str) -> String {
-        let response: Value = serde_json::from_str(&self.stop(prompt_id, false)).unwrap();
-        let hook = &response["hookSpecificOutput"];
-        assert_eq!(hook["hookEventName"], "Stop");
-        let context = hook["additionalContext"].as_str().unwrap();
-        assert!(context.contains("Perform a short retrospective"));
-        context
-            .split_once("draft --task ")
-            .unwrap()
-            .1
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .to_owned()
+        task_id(&self.stop(prompt_id, false))
     }
 
     fn proposal(&self, id: &str, path: &str, edit: &str, title: &str) {
@@ -101,6 +99,33 @@ impl Project {
             "",
         ))
     }
+}
+
+fn stop_input(cwd: &Path, prompt_id: &str, active: bool) -> String {
+    json!({
+        "cwd": cwd,
+        "session_id": "session-1",
+        "prompt_id": prompt_id,
+        "stop_hook_active": active,
+        "hook_event_name": "Stop",
+    })
+    .to_string()
+}
+
+fn task_id(response: &str) -> String {
+    let response: Value = serde_json::from_str(response).unwrap();
+    let hook = &response["hookSpecificOutput"];
+    assert_eq!(hook["hookEventName"], "Stop");
+    let context = hook["additionalContext"].as_str().unwrap();
+    assert!(context.contains("Perform a short retrospective"));
+    context
+        .split_once("draft --task ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
 }
 
 fn stdout(output: Output) -> String {
@@ -208,8 +233,55 @@ fn init_rejects_disabled_hooks_and_malformed_handlers_without_writing() {
 }
 
 #[test]
+fn init_updates_only_the_launcher_after_approval() {
+    let project = Project::new();
+    let cwd = project.0.path();
+    let old = project.path("old prefix/ark");
+    let new = project.path("new prefix/ark");
+    for executable in [&old, &new] {
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_ark"), executable).unwrap();
+    }
+    let old = old.canonicalize().unwrap();
+    let new = new.canonicalize().unwrap();
+
+    const SETTINGS: &str = ".claude/settings.json";
+    project.write(SETTINGS, r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]},"env":{"KEY":"value"}}"#);
+    stdout(project.run_with(&old, cwd, &["init"], "y\n", false));
+    let original = project.read(SETTINGS);
+    fs::remove_file(&old).unwrap();
+    let preview = stdout(project.run_with(&new, cwd, &["init"], "n\n", false));
+    assert!(preview.contains("old prefix/ark") && preview.contains("new prefix/ark"));
+    assert_eq!(project.read(SETTINGS), original);
+
+    stdout(project.run_with(&new, cwd, &["init"], "y\n", false));
+    let updated = project.read(SETTINGS);
+    let mut expected: Value = serde_json::from_str(&original).unwrap();
+    expected["hooks"]["Stop"][1]["hooks"][0]["command"] = json!(new);
+    assert_eq!(serde_json::from_str::<Value>(&updated).unwrap(), expected);
+    stdout(project.run_with(&new, cwd, &["init"], "", false));
+    assert_eq!(project.read(SETTINGS), updated);
+
+    let handler = &expected["hooks"]["Stop"][1]["hooks"][0];
+    let executable = Path::new(handler["command"].as_str().unwrap());
+    let input = stop_input(cwd, "after-move", false);
+    let run_hook = || {
+        stdout(project.run_with(
+            executable,
+            cwd,
+            &[handler["args"][0].as_str().unwrap()],
+            &input,
+            true,
+        ))
+    };
+    task_id(&run_hook());
+    assert_eq!(run_hook(), "");
+}
+
+#[test]
 fn a_stop_requests_one_retrospective_per_prompt() {
     let project = Project::new();
+    project.write("src/.git", "fixture, not a Git checkout");
     let first = project.task("first");
     assert_eq!(project.stop("first", false), "");
     assert_eq!(project.stop("first", true), "");
@@ -222,6 +294,88 @@ fn a_stop_requests_one_retrospective_per_prompt() {
         "No pending proposals.\n"
     );
     assert!(!project.path("src/.ark").exists());
+}
+
+#[test]
+fn stop_and_proposal_use_the_active_worktree() {
+    let project = Project::new();
+    let main = project.0.path();
+    let git = |args: &[&str]| {
+        stdout(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(main)
+                .output()
+                .unwrap(),
+        )
+    };
+    git(&["init", "--quiet"]);
+    project.write("AGENTS.md", "Main instructions\n");
+    git(&["add", "AGENTS.md"]);
+    git(&[
+        "-c",
+        "user.name=Ark Test",
+        "-c",
+        "user.email=ark@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+    ]);
+    let sibling = Project::new();
+    for (branch, worktree) in [
+        ("nested", project.path(".claude/worktrees/topic")),
+        ("sibling", sibling.path("topic")),
+    ] {
+        git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            branch,
+            worktree.to_str().unwrap(),
+        ]);
+        let cwd = worktree.join("src");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(worktree.join("AGENTS.md"), "Worktree instructions\n").unwrap();
+
+        let input = stop_input(&cwd, "same-prompt", false);
+        let response = stdout(project.run_in(&cwd, &["hook"], &input, true));
+        let id = task_id(&response);
+        assert!(!project.path(".ark").exists());
+        assert_eq!(stdout(project.run_in(&cwd, &["hook"], &input, true)), "");
+
+        let edit =
+            stdout(project.run_in(&worktree, &["draft", "--task", &id, "AGENTS.md"], "", false));
+        let edit = Path::new(edit.trim_end());
+        assert_eq!(fs::read_to_string(edit).unwrap(), "Worktree instructions\n");
+        fs::write(edit, "Worktree with verified check\n").unwrap();
+        stdout(project.run_in(
+            &worktree,
+            &[
+                "submit",
+                &id,
+                "--title",
+                "Run the check",
+                "--reason",
+                "The task exposed a missing check",
+            ],
+            "",
+            false,
+        ));
+        stdout(project.run_in(&worktree, &["merge", &id], "", false));
+        assert_eq!(
+            fs::read_to_string(worktree.join("AGENTS.md")).unwrap(),
+            "Worktree with verified check\n"
+        );
+        assert_eq!(project.read("AGENTS.md"), "Main instructions\n");
+    }
 }
 
 #[test]

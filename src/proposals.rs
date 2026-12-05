@@ -253,6 +253,7 @@ impl Store {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
         let (directory, name) = project.target(&record.proposal.path)?;
+        directory.ensure_no_recovery(id)?;
         let current = directory.read(name)?.with_context(|| {
             format!(
                 "{} was deleted. Proposal {id} is still pending.",
@@ -271,10 +272,11 @@ impl Store {
 
         record.set_status(Status::Applying)?;
         let (_, change) = record.pending(id)?;
-        directory.replace(
+        directory.replace_tracked(
             name,
             Some(record.proposal.base.as_bytes()),
             change.contents.as_bytes(),
+            id,
         )?;
         record.finish_merge(id)
     }
@@ -283,12 +285,15 @@ impl Store {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
         if status == Status::Applying
-            && project
-                .read_target(&record.proposal.path)
-                .is_ok_and(|contents| contents == change.contents)
+            && let Ok((directory, name)) = project.target(&record.proposal.path)
         {
-            record.set_status(Status::Merged)?;
-            bail!("proposal {id} was already merged");
+            directory.ensure_no_recovery(id)?;
+            if directory.read(name).is_ok_and(|current| {
+                current.is_some_and(|file| file.contents == change.contents.as_bytes())
+            }) {
+                record.set_status(Status::Merged)?;
+                bail!("proposal {id} was already merged");
+            }
         }
 
         record.set_status(Status::Rejected)?;
@@ -372,5 +377,65 @@ impl std::fmt::Display for Status {
             Self::Merged => "merged",
             Self::Rejected => "rejected",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn interrupted_exchange_keeps_the_proposal_pending_until_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: Directory::open(root.path()).unwrap(),
+        };
+        let store = Store::open(&project).unwrap();
+        let task = Task {
+            session_id: "session".to_owned(),
+            prompt_id: "prompt".to_owned(),
+        };
+        let id = task.id();
+        let target = root.path().join("AGENTS.md");
+        let recovery = root.path().join(format!(".ark-{id}.tmp"));
+        fs::write(&target, "proposal").unwrap();
+        fs::write(&recovery, "user edit").unwrap();
+        let directory = store
+            .directory
+            .create_child(PROPOSAL_DIRECTORY)
+            .unwrap()
+            .create_child(id.to_string())
+            .unwrap();
+        Record::create(
+            directory,
+            Proposal {
+                task,
+                path: PathBuf::from("AGENTS.md"),
+                base: "basis".to_owned(),
+                state: State::Submitted {
+                    status: Status::Applying,
+                    change: Change {
+                        title: "Title".to_owned(),
+                        reason: "Reason".to_owned(),
+                        contents: "proposal".to_owned(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        for result in [store.merge(&project, id), store.reject(&project, id)] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(recovery.file_name().unwrap().to_str().unwrap())
+            );
+        }
+        assert_eq!(fs::read_to_string(recovery).unwrap(), "user edit");
+        assert_eq!(fs::read_to_string(target).unwrap(), "proposal");
+        assert!(store.record(id).unwrap().pending(id).is_ok());
     }
 }

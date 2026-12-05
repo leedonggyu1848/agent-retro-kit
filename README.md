@@ -26,9 +26,11 @@ ark init
 
 표시된 Stop hook을 확인하고 `y`를 입력합니다. `Retrospectives are active`가 표시되면 Claude Code에서 작업을 시작합니다. Claude Code 세션이 이미 열려 있다면 Claude Code를 다시 시작합니다.
 
+`ark` 설치 경로가 바뀌면 `ark init`을 다시 실행합니다. 표시된 이전 경로와 새 경로를 확인한 뒤 `y`를 입력합니다.
+
 ## 제안 검토하고 적용하기
 
-프로젝트 루트에서 대기 목록을 열고 제안 ID를 확인합니다.
+작업한 프로젝트나 Git worktree의 루트에서 대기 목록을 열고 제안 ID를 확인합니다.
 
 ```sh
 ark list
@@ -42,6 +44,8 @@ ark merge "$PROPOSAL_ID"
 ```
 
 제안을 만든 뒤 원본이 바뀌거나 삭제되면 `merge`는 중단되고 제안은 대기 상태로 남습니다. 제안을 거절하려면 `ark reject "$PROPOSAL_ID"`를 실행합니다.
+
+오류에 복구 파일 경로가 표시되면 현재 원본과 복구 파일을 확인합니다. 필요한 편집을 보존한 뒤 복구 파일을 다른 위치로 옮기고 제안을 다시 검토합니다.
 
 제안은 프로젝트의 `.ark/`에 저장됩니다. 수정 대상은 이미 존재하는 루트 `CLAUDE.md`, `AGENTS.md`, 또는 `.claude/skills/<이름>/SKILL.md` 한 곳입니다.
 

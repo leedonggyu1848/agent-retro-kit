@@ -1,7 +1,10 @@
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use rustix::fs::{Mode, OFlags, open};
 
 use crate::files::{Directory, Snapshot};
 
@@ -16,8 +19,17 @@ impl Project {
     }
 
     pub fn for_claude(cwd: &Path) -> Result<Self> {
-        let root = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
-        Self::open(root.as_deref().unwrap_or(cwd))
+        let cwd = cwd
+            .canonicalize()
+            .context("resolve Claude Code working directory")?;
+        let session_root = std::env::var_os("CLAUDE_PROJECT_DIR")
+            .and_then(|path| PathBuf::from(path).canonicalize().ok());
+        let session_root = session_root.as_deref().filter(|root| cwd.starts_with(root));
+        let worktree = cwd
+            .ancestors()
+            .take_while(|path| Some(*path) != session_root)
+            .find(|path| is_checkout(path));
+        Self::open(worktree.or(session_root).unwrap_or(&cwd))
     }
 
     fn open(path: &Path) -> Result<Self> {
@@ -64,6 +76,28 @@ impl Project {
         text_file(&directory, name)
             .with_context(|| format!("read instruction file {}", path.display()))
     }
+}
+
+fn is_checkout(root: &Path) -> bool {
+    let git = root.join(".git");
+    let Ok(metadata) = git.symlink_metadata() else {
+        return false;
+    };
+    if metadata.is_dir() {
+        return git.join("HEAD").is_file();
+    }
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(fd) = open(
+        &git,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let mut prefix = [0; 8];
+    File::from(fd).read_exact(&mut prefix).is_ok() && &prefix == b"gitdir: "
 }
 
 pub fn text_file(directory: &Directory, name: impl AsRef<OsStr>) -> Result<String> {

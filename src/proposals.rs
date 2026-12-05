@@ -175,6 +175,7 @@ impl Store {
             "proposal {id} was already submitted"
         );
 
+        Project::validate_target(&record.proposal.path)?;
         let contents = text_file(&record.directory, EDIT)?;
         if contents == record.proposal.base {
             println!("No changes to submit.");
@@ -258,7 +259,11 @@ impl Store {
     pub fn merge(&self, project: &Project, id: Uuid) -> Result<()> {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
-        let (directory, name) = project.target(&record.proposal.path)?;
+        let (directory, name) = if status == Status::Applying {
+            project.recovery_target(&record.proposal.path)?
+        } else {
+            project.target(&record.proposal.path)?
+        };
         directory.ensure_no_recovery(id)?;
         let current = directory.read(name)?.with_context(|| {
             format!(
@@ -269,6 +274,7 @@ impl Store {
         if status == Status::Applying && current.contents == change.contents.as_bytes() {
             return record.finish_merge(id);
         }
+        Project::validate_target(&record.proposal.path)?;
         let path = directory.path().join(name);
         ensure!(
             current.contents == record.proposal.base.as_bytes(),
@@ -291,7 +297,7 @@ impl Store {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
         if status == Status::Applying
-            && let Ok((directory, name)) = project.target(&record.proposal.path)
+            && let Ok((directory, name)) = project.recovery_target(&record.proposal.path)
         {
             directory.ensure_no_recovery(id)?;
             if directory.read(name).is_ok_and(|current| {

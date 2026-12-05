@@ -122,6 +122,11 @@ fn task_id(response: &str) -> String {
 }
 
 fn context_task_id(context: &str) -> String {
+    assert!(context.contains("Inspect the project root AGENTS.md"));
+    assert!(context.contains(".agents/skills/<name>/SKILL.md"));
+    for path in ["CLAUDE.md", "GEMINI.md", ".claude/skills/"] {
+        assert!(!context.contains(path));
+    }
     context
         .split_once("draft --task ")
         .unwrap()
@@ -443,7 +448,7 @@ fn concurrent_stop_events_claim_one_retrospective() {
 fn proposals_show_the_diff_and_only_apply_the_selected_edit() {
     let project = Project::new();
     project.write("AGENTS.md", "Run checks before submitting.\n");
-    project.write(".claude/skills/review/SKILL.md", "Review the changes.\n");
+    project.write(".agents/skills/review/SKILL.md", "Review the changes.\n");
 
     let a = project.task("a");
     let b = project.task("b");
@@ -455,13 +460,13 @@ fn proposals_show_the_diff_and_only_apply_the_selected_edit() {
     );
     project.proposal(
         &b,
-        ".claude/skills/review/SKILL.md",
+        ".agents/skills/review/SKILL.md",
         "Review the changes with git diff.\n",
         "Document git diff",
     );
     let original = project.read("AGENTS.md");
     assert_eq!(
-        project.read(".claude/skills/review/SKILL.md"),
+        project.read(".agents/skills/review/SKILL.md"),
         "Review the changes.\n"
     );
 
@@ -474,7 +479,7 @@ fn proposals_show_the_diff_and_only_apply_the_selected_edit() {
     stdout(project.run(&["merge", &b], ""));
     assert_eq!(project.read("AGENTS.md"), original);
     assert_eq!(
-        project.read(".claude/skills/review/SKILL.md"),
+        project.read(".agents/skills/review/SKILL.md"),
         "Review the changes with git diff.\n"
     );
     let list = stdout(project.run(&["list"], ""));
@@ -494,38 +499,38 @@ fn proposals_show_the_diff_and_only_apply_the_selected_edit() {
 #[test]
 fn same_file_proposals_compare_their_own_base() {
     let project = Project::new();
-    project.write("CLAUDE.md", "Run tests.\n");
+    project.write("AGENTS.md", "Run tests.\n");
     let a = project.task("a");
     let b = project.task("b");
     let c = project.task("c");
-    project.proposal(&a, "CLAUDE.md", "Run cargo test.\n", "Document cargo test");
+    project.proposal(&a, "AGENTS.md", "Run cargo test.\n", "Document cargo test");
     project.proposal(
         &b,
-        "CLAUDE.md",
+        "AGENTS.md",
         "Run cargo test --locked.\n",
         "Document locked tests",
     );
     project.proposal(
         &c,
-        "CLAUDE.md",
+        "AGENTS.md",
         "Run cargo test --release.\n",
         "Document release tests",
     );
 
     stdout(project.run(&["merge", &b], ""));
     let stale = stderr(project.run(&["merge", &a], ""));
-    assert!(stale.contains("CLAUDE.md") && stale.contains("changed"));
-    assert_eq!(project.read("CLAUDE.md"), "Run cargo test --locked.\n");
+    assert!(stale.contains("AGENTS.md") && stale.contains("changed"));
+    assert_eq!(project.read("AGENTS.md"), "Run cargo test --locked.\n");
 
-    project.write("CLAUDE.md", "The user edited this.");
+    project.write("AGENTS.md", "The user edited this.");
     let stale = stderr(project.run(&["merge", &c], ""));
-    assert!(stale.contains("CLAUDE.md") && stale.contains("changed"));
-    assert_eq!(project.read("CLAUDE.md"), "The user edited this.");
+    assert!(stale.contains("AGENTS.md") && stale.contains("changed"));
+    assert_eq!(project.read("AGENTS.md"), "The user edited this.");
 
-    fs::remove_file(project.path("CLAUDE.md")).unwrap();
+    fs::remove_file(project.path("AGENTS.md")).unwrap();
     let deleted = stderr(project.run(&["merge", &c], ""));
-    assert!(deleted.contains("CLAUDE.md") && deleted.contains("deleted"));
-    assert!(!project.path("CLAUDE.md").exists());
+    assert!(deleted.contains("AGENTS.md") && deleted.contains("deleted"));
+    assert!(!project.path("AGENTS.md").exists());
     let list = stdout(project.run(&["list"], ""));
     assert!(list.contains(&a) && list.contains(&c) && !list.contains(&b));
     stdout(project.run(&["reject", &c], ""));
@@ -537,11 +542,20 @@ fn same_file_proposals_compare_their_own_base() {
 fn drafts_reject_unsupported_paths_and_do_not_submit_empty_changes() {
     let project = Project::new();
     let id = project.task("a");
-    project.write("README.md", "Outside the supported targets.\n");
     project.write("AGENTS.md", "Run checks.\n");
-    for path in ["README.md", "../AGENTS.md", "CLAUDE.md"] {
-        stderr(project.run(&["draft", "--task", &id, path], ""));
+    for path in [
+        "README.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        ".claude/skills/review/SKILL.md",
+    ] {
+        project.write(path, "Outside the supported targets.\n");
+        assert!(
+            stderr(project.run(&["draft", "--task", &id, path], ""))
+                .contains("not a supported instruction file path")
+        );
     }
+    stderr(project.run(&["draft", "--task", &id, "../AGENTS.md"], ""));
 
     stdout(project.run(&["draft", "--task", &id, "AGENTS.md"], ""));
     assert_eq!(project.submit(&id, "No-op"), "No changes to submit.\n");
@@ -558,11 +572,11 @@ fn target_symlinks_are_rejected_at_draft_and_merge() {
     let outside = Project::new();
     outside.write("SKILL.md", "Outside.\n");
     let id = project.task("a");
-    project.write(".claude/skills/local/SKILL.md", "Inside.\n");
+    project.write(".agents/skills/local/SKILL.md", "Inside.\n");
     symlink(outside.path("SKILL.md"), project.path("AGENTS.md")).unwrap();
-    symlink(outside.0.path(), project.path(".claude/skills/remote")).unwrap();
+    symlink(outside.0.path(), project.path(".agents/skills/remote")).unwrap();
 
-    for path in ["AGENTS.md", ".claude/skills/remote/SKILL.md"] {
+    for path in ["AGENTS.md", ".agents/skills/remote/SKILL.md"] {
         assert!(
             stderr(project.run(&["draft", "--task", &id, path], ""))
                 .contains("without following symlinks")
@@ -571,15 +585,94 @@ fn target_symlinks_are_rejected_at_draft_and_merge() {
 
     project.proposal(
         &id,
-        ".claude/skills/local/SKILL.md",
+        ".agents/skills/local/SKILL.md",
         "Edited.\n",
         "Edit the local skill",
     );
-    fs::remove_dir_all(project.path(".claude/skills/local")).unwrap();
-    symlink(outside.0.path(), project.path(".claude/skills/local")).unwrap();
+    fs::remove_dir_all(project.path(".agents/skills/local")).unwrap();
+    symlink(outside.0.path(), project.path(".agents/skills/local")).unwrap();
     assert!(stderr(project.run(&["merge", &id], "")).contains("without following symlinks"));
     assert_eq!(outside.read("SKILL.md"), "Outside.\n");
     assert!(stdout(project.run(&["list"], "")).contains(&id));
+}
+
+#[test]
+fn legacy_proposals_can_be_reviewed_but_cannot_apply_new_edits() {
+    let project = Project::new();
+    let base = "Run tests.\n";
+    let edit = "Run cargo test.\n";
+    project.write("AGENTS.md", base);
+
+    let id = project.task("legacy-draft");
+    stdout(project.run(&["draft", "--task", &id, "AGENTS.md"], ""));
+    let record = format!(".ark/proposals/{id}/proposal.json");
+    let mut draft: Value = serde_json::from_str(&project.read(&record)).unwrap();
+    draft["path"] = json!("CLAUDE.md");
+    project.write(&record, &draft.to_string());
+    project.write(&format!(".ark/proposals/{id}/edit.md"), edit);
+    project.write("CLAUDE.md", base);
+    assert!(
+        stderr(project.run(
+            &[
+                "submit",
+                &id,
+                "--title",
+                "Tests",
+                "--reason",
+                "Missing command"
+            ],
+            "",
+        ))
+        .contains("not a supported instruction file path")
+    );
+    assert_eq!(project.read(&record), draft.to_string());
+
+    for (legacy, applied, finish) in [
+        ("CLAUDE.md", false, "reject"),
+        ("GEMINI.md", true, "merge"),
+        (".claude/skills/review/SKILL.md", true, "reject"),
+    ] {
+        let id = project.task(legacy);
+        project.proposal(&id, "AGENTS.md", edit, "Document cargo test");
+        let record = format!(".ark/proposals/{id}/proposal.json");
+        let mut state: Value = serde_json::from_str(&project.read(&record)).unwrap();
+        state["path"] = json!(legacy);
+        if applied {
+            state["status"] = json!("applying");
+        }
+        project.write(&record, &state.to_string());
+        project.write(legacy, if applied { edit } else { base });
+        assert!(stdout(project.run(&["list"], "")).contains(&id));
+        assert!(stdout(project.run(&["show", &id], "")).contains(legacy));
+
+        if !applied {
+            for status in ["pending", "applying"] {
+                state["status"] = json!(status);
+                project.write(&record, &state.to_string());
+                assert!(
+                    stderr(project.run(&["merge", &id], ""))
+                        .contains("not a supported instruction file path")
+                );
+                assert_eq!(project.read(&record), state.to_string());
+                assert_eq!(project.read(legacy), base);
+            }
+        }
+        if applied && finish == "reject" {
+            let recovery = format!(".claude/skills/review/.ark-{id}.tmp");
+            project.write(&recovery, "user edit");
+            assert!(stderr(project.run(&["reject", &id], "")).contains(&recovery));
+            assert_eq!(project.read(&recovery), "user edit");
+            assert_eq!(project.read(&record), state.to_string());
+            fs::remove_file(project.path(&recovery)).unwrap();
+            assert!(stderr(project.run(&["reject", &id], "")).contains("already merged"));
+        } else {
+            stdout(project.run(&[finish, &id], ""));
+        }
+        let status = if applied { "[merged]" } else { "[rejected]" };
+        assert!(stdout(project.run(&["show", &id], "")).contains(status));
+        assert_eq!(project.read(legacy), if applied { edit } else { base });
+        assert_eq!(project.read("AGENTS.md"), base);
+    }
 }
 
 #[test]
@@ -682,10 +775,10 @@ fn agy_continues_each_completed_turn_once_in_its_workspace() {
     input["continuationActive"] = json!(true);
     assert_eq!(stop(&input)["decision"], "allow");
     assert!(!project.path(".ark").exists());
-    other.write("GEMINI.md", "Rules\n");
-    other.proposal(&first_id, "GEMINI.md", "Updated rules\n", "Add a check");
+    other.write("AGENTS.md", "Rules\n");
+    other.proposal(&first_id, "AGENTS.md", "Updated rules\n", "Add a check");
     stdout(other.run(&["reject", &first_id], ""));
-    assert_eq!(other.read("GEMINI.md"), "Rules\n");
+    assert_eq!(other.read("AGENTS.md"), "Rules\n");
 }
 
 #[test]

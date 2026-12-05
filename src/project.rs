@@ -73,40 +73,55 @@ impl Project {
         })
     }
 
+    pub fn validate_target(path: &Path) -> Result<()> {
+        Self::target_parts(path, false).map(|_| ())
+    }
+
     pub fn target(&self, path: &Path) -> Result<(Directory, &'static str)> {
+        self.open_target(path, false)
+    }
+
+    pub fn recovery_target(&self, path: &Path) -> Result<(Directory, &'static str)> {
+        self.open_target(path, true)
+    }
+
+    fn open_target(&self, path: &Path, allow_legacy: bool) -> Result<(Directory, &'static str)> {
+        let (parents, name) = Self::target_parts(path, allow_legacy)?;
+        let mut directory = self.root.try_clone()?;
+        for parent in parents {
+            directory = directory.child(parent, false)?.with_context(|| {
+                format!(
+                    "directory {} does not exist",
+                    directory.path().join(parent).display()
+                )
+            })?;
+        }
+        Ok((directory, name))
+    }
+
+    fn target_parts(path: &Path, allow_legacy: bool) -> Result<(Vec<&OsStr>, &'static str)> {
         let parts = path.components().collect::<Vec<_>>();
         match parts.as_slice() {
-            [Component::Normal(name)] if *name == "GEMINI.md" => {
-                Ok((self.root.try_clone()?, "GEMINI.md"))
+            [Component::Normal(name)] if *name == "AGENTS.md" => Ok((vec![], "AGENTS.md")),
+            [Component::Normal(name)] if allow_legacy && *name == "CLAUDE.md" => {
+                Ok((vec![], "CLAUDE.md"))
             }
-            [Component::Normal(name)] if *name == "CLAUDE.md" => {
-                Ok((self.root.try_clone()?, "CLAUDE.md"))
-            }
-            [Component::Normal(name)] if *name == "AGENTS.md" => {
-                Ok((self.root.try_clone()?, "AGENTS.md"))
+            [Component::Normal(name)] if allow_legacy && *name == "GEMINI.md" => {
+                Ok((vec![], "GEMINI.md"))
             }
             [
                 Component::Normal(config),
                 Component::Normal(skills),
                 Component::Normal(skill),
                 Component::Normal(name),
-            ] if (*config == ".claude" || *config == ".agents")
+            ] if (*config == ".agents" || (allow_legacy && *config == ".claude"))
                 && *skills == "skills"
                 && *name == "SKILL.md" =>
             {
-                let mut directory = self.root.try_clone()?;
-                for name in [config, skills, skill] {
-                    directory = directory.child(name, false)?.with_context(|| {
-                        format!(
-                            "directory {} does not exist",
-                            directory.path().join(name).display()
-                        )
-                    })?;
-                }
-                Ok((directory, "SKILL.md"))
+                Ok((vec![config, skills, skill], "SKILL.md"))
             }
             _ => bail!(
-                "{} is not a supported instruction file path",
+                "{} is not a supported instruction file path. Use AGENTS.md or .agents/skills/<name>/SKILL.md.",
                 path.display()
             ),
         }

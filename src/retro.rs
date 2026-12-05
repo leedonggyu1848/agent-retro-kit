@@ -32,8 +32,8 @@ pub fn instructions(project: &Project, task: Task) -> Result<Option<String>> {
     let context = format!(
         "Perform a short retrospective on the work you just completed. Could one change to an existing project instruction or skill prevent a problem you observed in this task?
 If there is no concrete evidence, finish without creating a proposal.
-If there is evidence, write the next action you verified during the task. If a rule already covers the same point, edit that sentence. Choose one file whose scope matches the rule.
-The supported targets are the project root CLAUDE.md, AGENTS.md, GEMINI.md, .agents/skills/<name>/SKILL.md, and .claude/skills/<name>/SKILL.md. The target must already exist.
+If there is evidence, write the next action you verified during the task. If a rule already covers the same point, edit that sentence.
+Inspect the project root AGENTS.md and any relevant .agents/skills/<name>/SKILL.md. Choose one existing file whose scope matches the rule. If none exists, finish without creating a proposal.
 Run the following commands from the project root {}. Replace <path> with the target's quoted project-relative path.
 
 {} draft --task {id} <path>

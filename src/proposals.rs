@@ -22,6 +22,8 @@ pub struct Store {
 
 #[derive(Deserialize, Serialize)]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub session_id: String,
     pub prompt_id: String,
 }
@@ -34,7 +36,11 @@ impl Task {
             self.session_id,
             self.prompt_id
         );
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
+        let namespace = match &self.source {
+            Some(source) => Uuid::new_v5(&Uuid::NAMESPACE_OID, source.as_bytes()),
+            None => Uuid::NAMESPACE_OID,
+        };
+        Uuid::new_v5(&namespace, key.as_bytes())
     }
 }
 
@@ -169,6 +175,7 @@ impl Store {
             "proposal {id} was already submitted"
         );
 
+        Project::validate_target(&record.proposal.path)?;
         let contents = text_file(&record.directory, EDIT)?;
         if contents == record.proposal.base {
             println!("No changes to submit.");
@@ -252,7 +259,11 @@ impl Store {
     pub fn merge(&self, project: &Project, id: Uuid) -> Result<()> {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
-        let (directory, name) = project.target(&record.proposal.path)?;
+        let (directory, name) = if status == Status::Applying {
+            project.recovery_target(&record.proposal.path)?
+        } else {
+            project.target(&record.proposal.path)?
+        };
         directory.ensure_no_recovery(id)?;
         let current = directory.read(name)?.with_context(|| {
             format!(
@@ -263,6 +274,7 @@ impl Store {
         if status == Status::Applying && current.contents == change.contents.as_bytes() {
             return record.finish_merge(id);
         }
+        Project::validate_target(&record.proposal.path)?;
         let path = directory.path().join(name);
         ensure!(
             current.contents == record.proposal.base.as_bytes(),
@@ -285,7 +297,7 @@ impl Store {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
         if status == Status::Applying
-            && let Ok((directory, name)) = project.target(&record.proposal.path)
+            && let Ok((directory, name)) = project.recovery_target(&record.proposal.path)
         {
             directory.ensure_no_recovery(id)?;
             if directory.read(name).is_ok_and(|current| {
@@ -394,6 +406,7 @@ mod tests {
         };
         let store = Store::open(&project).unwrap();
         let task = Task {
+            source: None,
             session_id: "session".to_owned(),
             prompt_id: "prompt".to_owned(),
         };

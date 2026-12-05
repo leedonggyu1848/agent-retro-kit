@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{Mode, OFlags, open};
 
 use crate::files::{Directory, Snapshot};
+use crate::install::{Agent, is_configured};
 
 pub struct Project {
     pub root: Directory,
@@ -19,17 +20,17 @@ impl Project {
         Self::open(&cwd)
     }
 
-    pub fn for_claude(cwd: &Path) -> Result<Self> {
+    pub fn for_session(cwd: &Path, session_root: Option<&Path>) -> Result<Self> {
         let cwd = cwd
             .canonicalize()
-            .context("resolve Claude Code working directory")?;
-        let Some(session_root) = std::env::var_os("CLAUDE_PROJECT_DIR") else {
+            .context("resolve hook working directory")?;
+        let Some(session_root) = session_root else {
             let checkout = Checkout::find(&cwd);
             return Self::open(checkout.map_or(&cwd, |checkout| checkout.root));
         };
-        let session_root = PathBuf::from(session_root)
+        let session_root = session_root
             .canonicalize()
-            .context("resolve CLAUDE_PROJECT_DIR")?;
+            .context("resolve hook project directory")?;
         let root = match (Checkout::find(&session_root), Checkout::find(&cwd)) {
             (Some(session), Some(active))
                 if session.root != active.root
@@ -43,40 +44,84 @@ impl Project {
         Self::open(root)
     }
 
+    pub fn for_native_hook(cwd: &Path, workspace: Option<&Path>, agent: Agent) -> Result<Self> {
+        let fallback = Self::for_session(cwd, workspace)?;
+        let cwd = cwd
+            .canonicalize()
+            .context("resolve hook working directory")?;
+        // Antigravity discovers hooks from its workspace; Codex reports its turn's cwd.
+        let start = if workspace.is_some() {
+            fallback.root.path()
+        } else {
+            &cwd
+        };
+        let boundary = Checkout::find(start).map_or(fallback.root.path(), |checkout| checkout.root);
+        for ancestor in start.ancestors() {
+            if is_configured(ancestor, agent)? {
+                return Self::open(ancestor);
+            }
+            if ancestor == boundary {
+                break;
+            }
+        }
+        Ok(fallback)
+    }
+
     fn open(path: &Path) -> Result<Self> {
         Ok(Self {
             root: Directory::open(path)?,
         })
     }
 
+    pub fn validate_target(path: &Path) -> Result<()> {
+        Self::target_parts(path, false).map(|_| ())
+    }
+
     pub fn target(&self, path: &Path) -> Result<(Directory, &'static str)> {
+        self.open_target(path, false)
+    }
+
+    pub fn recovery_target(&self, path: &Path) -> Result<(Directory, &'static str)> {
+        self.open_target(path, true)
+    }
+
+    fn open_target(&self, path: &Path, allow_legacy: bool) -> Result<(Directory, &'static str)> {
+        let (parents, name) = Self::target_parts(path, allow_legacy)?;
+        let mut directory = self.root.try_clone()?;
+        for parent in parents {
+            directory = directory.child(parent, false)?.with_context(|| {
+                format!(
+                    "directory {} does not exist",
+                    directory.path().join(parent).display()
+                )
+            })?;
+        }
+        Ok((directory, name))
+    }
+
+    fn target_parts(path: &Path, allow_legacy: bool) -> Result<(Vec<&OsStr>, &'static str)> {
         let parts = path.components().collect::<Vec<_>>();
         match parts.as_slice() {
-            [Component::Normal(name)] if *name == "CLAUDE.md" => {
-                Ok((self.root.try_clone()?, "CLAUDE.md"))
+            [Component::Normal(name)] if *name == "AGENTS.md" => Ok((vec![], "AGENTS.md")),
+            [Component::Normal(name)] if allow_legacy && *name == "CLAUDE.md" => {
+                Ok((vec![], "CLAUDE.md"))
             }
-            [Component::Normal(name)] if *name == "AGENTS.md" => {
-                Ok((self.root.try_clone()?, "AGENTS.md"))
+            [Component::Normal(name)] if allow_legacy && *name == "GEMINI.md" => {
+                Ok((vec![], "GEMINI.md"))
             }
             [
-                Component::Normal(claude),
+                Component::Normal(config),
                 Component::Normal(skills),
                 Component::Normal(skill),
                 Component::Normal(name),
-            ] if *claude == ".claude" && *skills == "skills" && *name == "SKILL.md" => {
-                let mut directory = self.root.try_clone()?;
-                for name in [claude, skills, skill] {
-                    directory = directory.child(name, false)?.with_context(|| {
-                        format!(
-                            "directory {} does not exist",
-                            directory.path().join(name).display()
-                        )
-                    })?;
-                }
-                Ok((directory, "SKILL.md"))
+            ] if (*config == ".agents" || (allow_legacy && *config == ".claude"))
+                && *skills == "skills"
+                && *name == "SKILL.md" =>
+            {
+                Ok((vec![config, skills, skill], "SKILL.md"))
             }
             _ => bail!(
-                "{} is not a supported instruction file path",
+                "{} is not a supported instruction file path. Use AGENTS.md or .agents/skills/<name>/SKILL.md.",
                 path.display()
             ),
         }

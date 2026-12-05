@@ -1,0 +1,376 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+use uuid::Uuid;
+
+use crate::files::Directory;
+use crate::project::{Project, text_file};
+
+const STATE_DIRECTORY: &str = ".ark";
+const TASK_DIRECTORY: &str = "tasks";
+const PROPOSAL_DIRECTORY: &str = "proposals";
+const RECORD: &str = "proposal.json";
+const EDIT: &str = "edit.md";
+
+pub struct Store {
+    directory: Directory,
+    _lock: File,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Task {
+    pub session_id: String,
+    pub prompt_id: String,
+}
+
+impl Task {
+    pub fn id(&self) -> Uuid {
+        let key = format!(
+            "{}:{}{}",
+            self.session_id.len(),
+            self.session_id,
+            self.prompt_id
+        );
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Proposal {
+    task: Task,
+    path: PathBuf,
+    base: String,
+    #[serde(flatten)]
+    state: State,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum State {
+    Draft,
+    Submitted {
+        status: Status,
+        #[serde(flatten)]
+        change: Change,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Pending,
+    Applying,
+    Merged,
+    Rejected,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Change {
+    title: String,
+    reason: String,
+    contents: String,
+}
+
+struct Record {
+    directory: Directory,
+    original: Vec<u8>,
+    proposal: Proposal,
+}
+
+impl Store {
+    pub fn open(project: &Project) -> Result<Self> {
+        Self::lock(project.root.create_child(STATE_DIRECTORY)?)
+    }
+
+    pub fn existing(project: &Project) -> Result<Option<Self>> {
+        project
+            .root
+            .child(STATE_DIRECTORY, false)?
+            .map(Self::lock)
+            .transpose()
+    }
+
+    fn lock(directory: Directory) -> Result<Self> {
+        let lock = directory.lock()?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    pub fn record_task(&self, id: Uuid, task: &Task) -> Result<bool> {
+        let tasks = self.directory.create_child(TASK_DIRECTORY)?;
+        let name = id.to_string();
+        if tasks.read(&name)?.is_some() {
+            return Ok(false);
+        }
+        tasks.replace(name, None, &serde_json::to_vec(task)?)?;
+        Ok(true)
+    }
+
+    fn task(&self, id: Uuid) -> Result<Task> {
+        let name = id.to_string();
+        let missing = || format!("no recorded retrospective task {id} in this project");
+        let tasks = self
+            .directory
+            .child(TASK_DIRECTORY, false)?
+            .with_context(missing)?;
+        let snapshot = tasks.read(&name)?.with_context(missing)?;
+        serde_json::from_slice(&snapshot.contents)
+            .with_context(|| format!("parse {}", tasks.path().join(name).display()))
+    }
+
+    pub fn draft(&self, project: &Project, id: Uuid, path: &Path) -> Result<()> {
+        let task = self.task(id)?;
+        let base = project.read_target(path)?;
+        let proposals = self.directory.create_child(PROPOSAL_DIRECTORY)?;
+        let directory = proposals.create_child(id.to_string())?;
+        let proposal = match Record::read(&directory)? {
+            Some(record) => {
+                ensure!(
+                    matches!(record.proposal.state, State::Draft) && record.proposal.path == path,
+                    "a proposal for task {id} already exists",
+                );
+                record
+            }
+            None => {
+                let proposal = Proposal {
+                    task,
+                    path: path.to_owned(),
+                    base,
+                    state: State::Draft,
+                };
+                Record::create(directory, proposal)?
+            }
+        };
+
+        if proposal.directory.read(EDIT)?.is_none() {
+            proposal
+                .directory
+                .replace(EDIT, None, proposal.proposal.base.as_bytes())?;
+        }
+        println!("{}", proposal.directory.path().join(EDIT).display());
+        Ok(())
+    }
+
+    pub fn submit(&self, id: Uuid, title: String, reason: String) -> Result<()> {
+        let mut record = self.record(id)?;
+        let title = title.trim().to_owned();
+        let reason = reason.trim().to_owned();
+        ensure!(
+            !title.is_empty() && !reason.is_empty(),
+            "title and reason must both have text"
+        );
+        ensure!(
+            matches!(record.proposal.state, State::Draft),
+            "proposal {id} was already submitted"
+        );
+
+        let contents = text_file(&record.directory, EDIT)?;
+        if contents == record.proposal.base {
+            println!("No changes to submit.");
+            return Ok(());
+        }
+
+        record.proposal.state = State::Submitted {
+            status: Status::Pending,
+            change: Change {
+                title,
+                reason,
+                contents,
+            },
+        };
+        record.save()?;
+        println!("Proposal {id} is pending review.");
+        Ok(())
+    }
+
+    pub fn list(project: &Project) -> Result<()> {
+        let store = Self::existing(project)?;
+        let proposals = store
+            .as_ref()
+            .map(|store| store.directory.child(PROPOSAL_DIRECTORY, false))
+            .transpose()?
+            .flatten();
+        let Some(proposals) = proposals else {
+            println!("No pending proposals.");
+            return Ok(());
+        };
+        let mut ids = proposals
+            .names()?
+            .into_iter()
+            .filter_map(|name| Uuid::parse_str(&name).ok())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let mut found = false;
+        for id in ids {
+            let Some(directory) = proposals.child(id.to_string(), false)? else {
+                continue;
+            };
+            let Some(record) = Record::read(&directory)? else {
+                continue;
+            };
+            if let State::Submitted {
+                status: Status::Pending | Status::Applying,
+                change,
+            } = record.proposal.state
+            {
+                println!("{id}\t{}\t{}", change.title, record.proposal.path.display());
+                found = true;
+            }
+        }
+        if !found {
+            println!("No pending proposals.");
+        }
+        Ok(())
+    }
+
+    pub fn show(&self, id: Uuid) -> Result<()> {
+        let Record { proposal, .. } = self.record(id)?;
+        let State::Submitted { status, change } = proposal.state else {
+            bail!("proposal {id} has not been submitted");
+        };
+        println!(
+            "{} [{status}]\n{}\n\n{}",
+            change.title,
+            proposal.path.display(),
+            change.reason
+        );
+        let path = proposal.path.to_string_lossy();
+        print!(
+            "{}",
+            TextDiff::from_lines(&proposal.base, &change.contents)
+                .unified_diff()
+                .header(&format!("a/{path}"), &format!("b/{path}")),
+        );
+        Ok(())
+    }
+
+    pub fn merge(&self, project: &Project, id: Uuid) -> Result<()> {
+        let mut record = self.record(id)?;
+        let (status, change) = record.pending(id)?;
+        let (directory, name) = project.target(&record.proposal.path)?;
+        let current = directory.read(name)?.with_context(|| {
+            format!(
+                "{} was deleted. Proposal {id} is still pending.",
+                directory.path().join(name).display()
+            )
+        })?;
+        if status == Status::Applying && current.contents == change.contents.as_bytes() {
+            return record.finish_merge(id);
+        }
+        let path = directory.path().join(name);
+        ensure!(
+            current.contents == record.proposal.base.as_bytes(),
+            "{} changed since the proposal was drafted. Proposal {id} is still pending.",
+            path.display(),
+        );
+
+        record.set_status(Status::Applying)?;
+        let (_, change) = record.pending(id)?;
+        directory.replace(
+            name,
+            Some(record.proposal.base.as_bytes()),
+            change.contents.as_bytes(),
+        )?;
+        record.finish_merge(id)
+    }
+
+    pub fn reject(&self, project: &Project, id: Uuid) -> Result<()> {
+        let mut record = self.record(id)?;
+        let (status, change) = record.pending(id)?;
+        if status == Status::Applying
+            && project
+                .read_target(&record.proposal.path)
+                .is_ok_and(|contents| contents == change.contents)
+        {
+            record.set_status(Status::Merged)?;
+            bail!("proposal {id} was already merged");
+        }
+
+        record.set_status(Status::Rejected)?;
+        println!("Rejected {id}.");
+        Ok(())
+    }
+
+    fn record(&self, id: Uuid) -> Result<Record> {
+        let name = id.to_string();
+        let missing = || format!("proposal {id} does not exist");
+        let proposals = self
+            .directory
+            .child(PROPOSAL_DIRECTORY, false)?
+            .with_context(missing)?;
+        let directory = proposals.child(name, false)?.with_context(missing)?;
+        Record::read(&directory)?.with_context(missing)
+    }
+}
+
+impl Record {
+    fn read(directory: &Directory) -> Result<Option<Self>> {
+        let Some(snapshot) = directory.read(RECORD)? else {
+            return Ok(None);
+        };
+        let proposal = serde_json::from_slice(&snapshot.contents)
+            .with_context(|| format!("parse {}", directory.path().join(RECORD).display()))?;
+        Ok(Some(Self {
+            directory: directory.try_clone()?,
+            original: snapshot.contents,
+            proposal,
+        }))
+    }
+
+    fn create(directory: Directory, proposal: Proposal) -> Result<Self> {
+        let original = serde_json::to_vec(&proposal)?;
+        directory.replace(RECORD, None, &original)?;
+        Ok(Self {
+            directory,
+            original,
+            proposal,
+        })
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let contents = serde_json::to_vec(&self.proposal)?;
+        self.directory
+            .replace(RECORD, Some(&self.original), &contents)?;
+        self.original = contents;
+        Ok(())
+    }
+
+    fn pending(&self, id: Uuid) -> Result<(Status, &Change)> {
+        match &self.proposal.state {
+            State::Submitted {
+                status: status @ (Status::Pending | Status::Applying),
+                change,
+            } => Ok((*status, change)),
+            _ => bail!("proposal {id} is not pending"),
+        }
+    }
+
+    fn set_status(&mut self, next: Status) -> Result<()> {
+        let State::Submitted { status, .. } = &mut self.proposal.state else {
+            bail!("proposal has not been submitted");
+        };
+        *status = next;
+        self.save()
+    }
+
+    fn finish_merge(&mut self, id: Uuid) -> Result<()> {
+        self.set_status(Status::Merged)?;
+        println!("Merged {id} into {}.", self.proposal.path.display());
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Pending | Self::Applying => "pending",
+            Self::Merged => "merged",
+            Self::Rejected => "rejected",
+        })
+    }
+}

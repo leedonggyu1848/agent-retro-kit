@@ -1,0 +1,405 @@
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Project(TempDir);
+
+impl Project {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.0.path().join(file)
+    }
+
+    fn write(&self, file: &str, contents: &str) {
+        let path = self.path(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.path(file)).unwrap()
+    }
+
+    fn run(&self, args: &[&str], input: &str) -> Output {
+        self.run_in(self.0.path(), args, input, false)
+    }
+
+    fn run_in(&self, cwd: &Path, args: &[&str], input: &str, claude: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ark"));
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("ARK_LAUNCHER")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if claude {
+            command.env("CLAUDE_PROJECT_DIR", self.0.path());
+        }
+        let mut child = command.spawn().unwrap();
+        if !input.is_empty() {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn stop(&self, prompt_id: &str, active: bool) -> String {
+        let cwd = self.path("src");
+        fs::create_dir_all(&cwd).unwrap();
+        let input = json!({
+            "cwd": cwd,
+            "session_id": "session-1",
+            "prompt_id": prompt_id,
+            "stop_hook_active": active,
+            "hook_event_name": "Stop",
+        });
+        stdout(self.run_in(&cwd, &["hook"], &input.to_string(), true))
+    }
+
+    fn task(&self, prompt_id: &str) -> String {
+        let response: Value = serde_json::from_str(&self.stop(prompt_id, false)).unwrap();
+        let hook = &response["hookSpecificOutput"];
+        assert_eq!(hook["hookEventName"], "Stop");
+        let context = hook["additionalContext"].as_str().unwrap();
+        assert!(context.contains("Perform a short retrospective"));
+        context
+            .split_once("draft --task ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn proposal(&self, id: &str, path: &str, edit: &str, title: &str) {
+        let copy = stdout(self.run(&["draft", "--task", id, path], ""));
+        let copy = PathBuf::from(copy.trim_end());
+        assert_eq!(copy.parent().unwrap().file_name().unwrap(), id);
+        fs::write(copy, edit).unwrap();
+        let output = self.submit(id, title);
+        assert!(output.contains("pending review"));
+    }
+
+    fn submit(&self, id: &str, title: &str) -> String {
+        stdout(self.run(
+            &[
+                "submit",
+                id,
+                "--title",
+                title,
+                "--reason",
+                "Observed a missing test command during the task.",
+            ],
+            "",
+        ))
+    }
+}
+
+fn stdout(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn stderr(output: Output) -> String {
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn init_preserves_hooks_and_waits_for_approval() {
+    let project = Project::new();
+    let original = json!({
+        "permissions": {"allow": ["Bash(echo *)"]},
+        "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "echo original"}]}],
+            "PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "true"}]}],
+        }
+    });
+    const SETTINGS: &str = ".claude/settings.json";
+    project.write(SETTINGS, &original.to_string());
+
+    let declined = stdout(project.run(&["init"], "n\n"));
+    assert!(declined.contains("Retrospectives are inactive"));
+    assert_eq!(project.read(SETTINGS), original.to_string());
+    assert!(!project.path(".ark").exists());
+
+    let accepted = stdout(project.run(&["init"], "y\n"));
+    assert!(accepted.contains("Retrospectives are active"));
+    let installed = project.read(SETTINGS);
+    let settings: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(settings["permissions"], original["permissions"]);
+    assert_eq!(
+        settings["hooks"]["PostToolUse"],
+        original["hooks"]["PostToolUse"]
+    );
+    let stop = settings["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 2);
+    assert_eq!(stop[0], original["hooks"]["Stop"][0]);
+    assert_eq!(stop[1]["hooks"][0]["args"], json!(["hook"]));
+
+    let repeated = stdout(project.run(&["init"], ""));
+    assert!(repeated.contains("Retrospectives are active"));
+    assert_eq!(project.read(SETTINGS), installed);
+
+    let mut changed = settings;
+    changed["hooks"]["Stop"][1]["hooks"][0]["args"] = json!(["different"]);
+    project.write(SETTINGS, &changed.to_string());
+    let error = stderr(project.run(&["init"], "y\n"));
+    assert!(
+        error.contains(".claude/settings.json")
+            && error.contains("different")
+            && error.contains("Expected")
+    );
+    assert_eq!(project.read(SETTINGS), changed.to_string());
+
+    project.write(SETTINGS, "broken json");
+    let error = stderr(project.run(&["init"], "y\n"));
+    assert!(error.contains(".claude/settings.json"));
+    assert_eq!(project.read(SETTINGS), "broken json");
+}
+
+#[test]
+fn init_rejects_disabled_hooks_and_malformed_handlers_without_writing() {
+    let project = Project::new();
+    const SETTINGS: &str = ".claude/settings.json";
+    for (settings, error) in [
+        (
+            json!({ "disableAllHooks": true }),
+            "disableAllHooks is true",
+        ),
+        (
+            json!({ "disableAllHooks": "false" }),
+            "disableAllHooks must be a boolean",
+        ),
+        (
+            json!({ "hooks": { "Stop": [{ "hooks": [{}] }] } }),
+            "type must be a non-empty string",
+        ),
+        (
+            json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command" }] }] } }),
+            "command must be a non-empty string",
+        ),
+    ] {
+        let original = settings.to_string();
+        project.write(SETTINGS, &original);
+        let message = stderr(project.run(&["init"], "y\n"));
+        assert!(
+            message.contains(SETTINGS) && message.contains(error),
+            "{message}"
+        );
+        assert_eq!(project.read(SETTINGS), original);
+    }
+}
+
+#[test]
+fn a_stop_requests_one_retrospective_per_prompt() {
+    let project = Project::new();
+    let first = project.task("first");
+    assert_eq!(project.stop("first", false), "");
+    assert_eq!(project.stop("first", true), "");
+    assert_eq!(project.stop("second", true), "");
+    let second = project.task("second");
+    assert_ne!(first, second);
+    assert_eq!(project.stop("second", false), "");
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        "No pending proposals.\n"
+    );
+    assert!(!project.path("src/.ark").exists());
+}
+
+#[test]
+fn concurrent_stop_events_claim_one_retrospective() {
+    let project = Project::new();
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| project.stop("concurrent", false));
+        let b = scope.spawn(|| project.stop("concurrent", false));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a.is_empty(), b.is_empty());
+}
+
+#[test]
+fn proposals_show_the_diff_and_only_apply_the_selected_edit() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks before submitting.\n");
+    project.write(".claude/skills/review/SKILL.md", "Review the changes.\n");
+
+    let a = project.task("a");
+    let b = project.task("b");
+    project.proposal(
+        &a,
+        "AGENTS.md",
+        "Run cargo test before submitting.\n",
+        "Document cargo test",
+    );
+    project.proposal(
+        &b,
+        ".claude/skills/review/SKILL.md",
+        "Review the changes with git diff.\n",
+        "Document git diff",
+    );
+    let original = project.read("AGENTS.md");
+    assert_eq!(
+        project.read(".claude/skills/review/SKILL.md"),
+        "Review the changes.\n"
+    );
+
+    let list = stdout(project.run(&["list"], ""));
+    assert!(list.contains(&a) && list.contains(&b));
+    let show = stdout(project.run(&["show", &b], ""));
+    assert!(show.contains("Observed a missing test command during the task."));
+    assert!(show.contains("-Review the changes.\n+Review the changes with git diff.\n"));
+
+    stdout(project.run(&["merge", &b], ""));
+    assert_eq!(project.read("AGENTS.md"), original);
+    assert_eq!(
+        project.read(".claude/skills/review/SKILL.md"),
+        "Review the changes with git diff.\n"
+    );
+    let list = stdout(project.run(&["list"], ""));
+    assert!(list.contains(&a) && !list.contains(&b));
+    assert!(stdout(project.run(&["show", &b], "")).contains("[merged]"));
+
+    stdout(project.run(&["reject", &a], ""));
+    assert_eq!(project.read("AGENTS.md"), original);
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        "No pending proposals.\n"
+    );
+    assert!(stdout(project.run(&["show", &a], "")).contains("[rejected]"));
+    assert!(stdout(project.run(&["show", &b], "")).contains("[merged]"));
+}
+
+#[test]
+fn same_file_proposals_compare_their_own_base() {
+    let project = Project::new();
+    project.write("CLAUDE.md", "Run tests.\n");
+    let a = project.task("a");
+    let b = project.task("b");
+    let c = project.task("c");
+    project.proposal(&a, "CLAUDE.md", "Run cargo test.\n", "Document cargo test");
+    project.proposal(
+        &b,
+        "CLAUDE.md",
+        "Run cargo test --locked.\n",
+        "Document locked tests",
+    );
+    project.proposal(
+        &c,
+        "CLAUDE.md",
+        "Run cargo test --release.\n",
+        "Document release tests",
+    );
+
+    stdout(project.run(&["merge", &b], ""));
+    let stale = stderr(project.run(&["merge", &a], ""));
+    assert!(stale.contains("CLAUDE.md") && stale.contains("changed"));
+    assert_eq!(project.read("CLAUDE.md"), "Run cargo test --locked.\n");
+
+    project.write("CLAUDE.md", "The user edited this.");
+    let stale = stderr(project.run(&["merge", &c], ""));
+    assert!(stale.contains("CLAUDE.md") && stale.contains("changed"));
+    assert_eq!(project.read("CLAUDE.md"), "The user edited this.");
+
+    fs::remove_file(project.path("CLAUDE.md")).unwrap();
+    let deleted = stderr(project.run(&["merge", &c], ""));
+    assert!(deleted.contains("CLAUDE.md") && deleted.contains("deleted"));
+    assert!(!project.path("CLAUDE.md").exists());
+    let list = stdout(project.run(&["list"], ""));
+    assert!(list.contains(&a) && list.contains(&c) && !list.contains(&b));
+    stdout(project.run(&["reject", &c], ""));
+    let list = stdout(project.run(&["list"], ""));
+    assert!(list.contains(&a) && !list.contains(&c));
+}
+
+#[test]
+fn drafts_reject_unsupported_paths_and_do_not_submit_empty_changes() {
+    let project = Project::new();
+    let id = project.task("a");
+    project.write("README.md", "Outside the supported targets.\n");
+    project.write("AGENTS.md", "Run checks.\n");
+    for path in ["README.md", "../AGENTS.md", "CLAUDE.md"] {
+        stderr(project.run(&["draft", "--task", &id, path], ""));
+    }
+
+    stdout(project.run(&["draft", "--task", &id, "AGENTS.md"], ""));
+    assert_eq!(project.submit(&id, "No-op"), "No changes to submit.\n");
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        "No pending proposals.\n"
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+}
+
+#[test]
+fn target_symlinks_are_rejected_at_draft_and_merge() {
+    let project = Project::new();
+    let outside = Project::new();
+    outside.write("SKILL.md", "Outside.\n");
+    let id = project.task("a");
+    project.write(".claude/skills/local/SKILL.md", "Inside.\n");
+    symlink(outside.path("SKILL.md"), project.path("AGENTS.md")).unwrap();
+    symlink(outside.0.path(), project.path(".claude/skills/remote")).unwrap();
+
+    for path in ["AGENTS.md", ".claude/skills/remote/SKILL.md"] {
+        assert!(
+            stderr(project.run(&["draft", "--task", &id, path], ""))
+                .contains("without following symlinks")
+        );
+    }
+
+    project.proposal(
+        &id,
+        ".claude/skills/local/SKILL.md",
+        "Edited.\n",
+        "Edit the local skill",
+    );
+    fs::remove_dir_all(project.path(".claude/skills/local")).unwrap();
+    symlink(outside.0.path(), project.path(".claude/skills/local")).unwrap();
+    assert!(stderr(project.run(&["merge", &id], "")).contains("without following symlinks"));
+    assert_eq!(outside.read("SKILL.md"), "Outside.\n");
+    assert!(stdout(project.run(&["list"], "")).contains(&id));
+}
+
+#[test]
+fn merge_recovers_after_the_target_was_replaced() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run tests.\n");
+    let id = project.task("a");
+    let edit = "Run cargo test.\n";
+    project.proposal(&id, "AGENTS.md", edit, "Document cargo test");
+
+    let record = format!(".ark/proposals/{id}/proposal.json");
+    let mut state: Value = serde_json::from_str(&project.read(&record)).unwrap();
+    state["status"] = json!("applying");
+    project.write(&record, &state.to_string());
+    project.write("AGENTS.md", edit);
+
+    stdout(project.run(&["merge", &id], ""));
+    assert_eq!(project.read("AGENTS.md"), edit);
+    assert!(stdout(project.run(&["show", &id], "")).contains("[merged]"));
+}

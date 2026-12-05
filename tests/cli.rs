@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -33,28 +33,21 @@ impl Project {
     }
 
     fn run_in(&self, cwd: &Path, args: &[&str], input: &str, claude: bool) -> Output {
+        let mut stdin = tempfile::tempfile().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        stdin.rewind().unwrap();
+
         let mut command = Command::new(env!("CARGO_BIN_EXE_ark"));
         command
             .args(args)
             .current_dir(cwd)
             .env_remove("ARK_LAUNCHER")
             .env_remove("CLAUDE_PROJECT_DIR")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(stdin);
         if claude {
             command.env("CLAUDE_PROJECT_DIR", self.0.path());
         }
-        let mut child = command.spawn().unwrap();
-        if !input.is_empty() {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-        }
-        child.wait_with_output().unwrap()
+        command.output().unwrap()
     }
 
     fn stop(&self, prompt_id: &str, active: bool) -> String {

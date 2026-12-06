@@ -9,6 +9,23 @@ permissions:
   contents: read
 
 jobs:
+  agents-md:
+    name: AGENTS.md length
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Keep AGENTS.md at 30 lines or fewer
+        run: |
+          lines=$(awk 'END { print NR }' AGENTS.md)
+          echo "AGENTS.md: ${lines} lines"
+          if [ "$lines" -gt 30 ]; then
+            echo "::error file=AGENTS.md::AGENTS.md has ${lines} lines (limit 30)"
+            exit 1
+          fi
+
   check:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}

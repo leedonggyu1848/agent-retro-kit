@@ -4,7 +4,7 @@
 
 ## 이슈 오케스트레이션
 
-구현 이슈를 맡은 메인 에이전트는 [issue-orchestration](.agents/skills/issue-orchestration/SKILL.md)을 사용한다. 탐색 결과를 작성자에게 넘기고, 구현 후에는 독립된 리뷰어가 변경과 검증 결과를 확인하게 한다.
+구현 이슈를 맡은 메인 에이전트는 [issue-orchestration](.agents/skills/issue-orchestration/SKILL.md)을 사용한다. 탐색 결과를 작성자에게 넘기고, 구현 후에는 독립된 리뷰어가 변경과 검증 결과를 확인하게 한다. 여러 이슈를 한꺼번에 처리하거나 처리 순서를 정할 때는 [issue-sweep](.agents/skills/issue-sweep/SKILL.md)으로 계획한다.
 
 ## 문서 작성
 

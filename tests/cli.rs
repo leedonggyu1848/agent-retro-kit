@@ -994,3 +994,64 @@ fn agy_keeps_the_user_turn_start_across_subagent_runs() {
     assert_eq!(stop("main", true), "allow");
     assert_eq!(task_count(&project), 1);
 }
+
+#[test]
+fn user_hooks_that_mention_ark_hook_are_not_ark_hooks() {
+    let project = Project::new();
+    let root = project.0.path();
+    const HOOKS: &str = ".codex/hooks.json";
+    let user = json!([{"hooks": [
+        {"type": "command", "command": "/x/ark hook pre-commit"},
+        {"type": "command", "command": "/opt/ark hook --agent codex 2>/dev/null || true"},
+    ]}]);
+    project.write(HOOKS, &json!({"hooks": {"PreToolUse": user}}).to_string());
+    stdout(project.run(&["init", "--agent", "codex"], "y\n"));
+    let installed: Value = serde_json::from_str(&project.read(HOOKS)).unwrap();
+    assert_eq!(installed["hooks"]["PreToolUse"], user);
+
+    let submit = json!({"cwd": root, "session_id": "session-1", "turn_id": "turn-1",
+        "hook_event_name": "UserPromptSubmit", "prompt": "next"});
+    let args = ["hook", "--agent", "codex", "--event", "turn-start"];
+    assert_eq!(stdout(project.run(&args, &submit.to_string())), "");
+    let stop = json!({"cwd": root, "session_id": "session-1", "turn_id": "turn-1",
+        "hook_event_name": "Stop", "stop_hook_active": false});
+    let output = stdout(project.run(&["hook", "--agent", "codex"], &stop.to_string()));
+    assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), json!({}));
+}
+
+#[test]
+fn agy_stop_runs_without_the_turn_start_handler() {
+    let project = Project::new();
+    let root = project.0.path();
+    stdout(project.run(&["init", "--agent", "agy"], "y\n"));
+    let mut config: Value = serde_json::from_str(&project.read(".agents/hooks.json")).unwrap();
+    config["ark-retrospective"]["PreInvocation"] = json!([]);
+    project.write(".agents/hooks.json", &config.to_string());
+    let input = json!({"hookEventName": "Stop", "conversationId": "main",
+        "workspacePaths": [root], "executionNum": 0, "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL"});
+    let output = stdout(project.run(&["hook", "--agent", "agy"], &input.to_string()));
+    let output: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["decision"], "continue");
+}
+
+#[test]
+fn a_turn_start_in_the_future_counts_as_long() {
+    let project = Project::new();
+    let root = project.0.path();
+    stdout(project.run(&["init"], "y\n"));
+    let submit = json!({"cwd": root, "session_id": "session-1", "prompt": "fix it",
+        "hook_event_name": "UserPromptSubmit"});
+    stdout(project.run_in(
+        root,
+        &["hook", "--event", "turn-start"],
+        &submit.to_string(),
+        true,
+    ));
+    let [record] = turn_records(&project).try_into().unwrap();
+    let mut turn = read_record(&record);
+    turn["started_at"] = json!(unix_now() + 3600);
+    fs::write(&record, turn.to_string()).unwrap();
+    let stop = stop_input(root, "future", false);
+    task_id(&stdout(project.run_in(root, &["hook"], &stop, true)));
+}

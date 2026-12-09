@@ -152,9 +152,9 @@ pub fn is_configured(root: &Path, agent: Agent) -> Result<bool> {
         if group.get("enabled").and_then(Value::as_bool) == Some(false) {
             return Ok(false);
         }
-        let handlers = agy_handlers(group, &expected)
-            .with_context(|| format!("inspect {}", path.display()))?;
-        return Ok(handlers[stop] == Some(&expected[stop].handler));
+        // At hook time only the Stop handler decides; the user may have removed the
+        // turn start handler to stop recording start times.
+        return Ok(group.get("Stop") == Some(&json!([expected[stop].handler])));
     }
     let Some(hooks) = object.get("hooks") else {
         return Ok(false);
@@ -508,10 +508,19 @@ fn is_ark(entry: &Value, expected: &[Expected], agent: Agent) -> bool {
             .is_some_and(|arguments| arguments.first().and_then(Value::as_str) == Some("hook"));
     }
 
-    command.match_indices("hook").any(|(index, word)| {
-        let (before, after) = (&command[..index], &command[index + word.len()..]);
-        before.ends_with(char::is_whitespace)
-            && after.chars().next().is_none_or(char::is_whitespace)
-            && is_ark_path(before.trim_end().trim_matches(['\'', '"']))
+    // Only the exact forms ark installs count, so a user hook such as
+    // `/x/ark hook pre-commit` or `ark hook --agent codex || true` is left alone.
+    command.match_indices(" hook").any(|(index, word)| {
+        let arguments = command[index + word.len()..]
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let is_agent = |name: &str| ["claude", "codex", "agy"].contains(&name);
+        let exact = match arguments.as_slice() {
+            [] => true,
+            ["--agent", agent] => is_agent(agent),
+            ["--agent", agent, "--event", "turn-start"] => is_agent(agent),
+            _ => false,
+        };
+        exact && is_ark_path(command[..index].trim_end().trim_matches(['\'', '"']))
     })
 }

@@ -157,7 +157,7 @@ pub fn end(project: &Project, agent: Agent, session: &str) -> Result<()> {
 }
 
 /// Reports whether the session's turn took at least the saved threshold.
-/// Without a start record there is nothing to compare, so the turn counts as long.
+/// Without a usable start record (missing or in the future) the turn counts as long.
 pub fn long_enough(project: &Project, agent: Agent, session: &str) -> Result<bool> {
     let state = project.root.child(STATE_DIRECTORY, false)?;
     let minutes = min_minutes(state.as_ref())?;
@@ -170,6 +170,10 @@ pub fn long_enough(project: &Project, agent: Agent, session: &str) -> Result<boo
     let Some((_, turn)) = read_turn(&turns, &record_name(agent, session))? else {
         return Ok(true);
     };
-    let elapsed = now()?.saturating_sub(turn.started_at);
-    Ok(elapsed >= minutes.saturating_mul(60))
+    let now = now()?;
+    if turn.started_at > now {
+        // A start in the future is as unreliable as a missing record.
+        return Ok(true);
+    }
+    Ok(now - turn.started_at >= minutes.saturating_mul(60))
 }

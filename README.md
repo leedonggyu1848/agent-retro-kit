@@ -12,10 +12,10 @@ npm 게시 전에는 저장소에서 CLI를 빌드합니다. 빌드한 `ark`를 
 cargo build --locked --release
 ```
 
-npm 패키지가 게시되면 실제 npm scope를 지정해 설치합니다.
+npm 패키지가 게시되면 아래 명령으로 설치합니다. 설치 후 `ark --version`으로 버전을 확인합니다.
 
 ```sh
-npm install -g "@${SCOPE}/agent-retro-kit"
+npm install -g @leedonggyu1848/agent-retro-kit
 ```
 
 ## 프로젝트에서 자동 회고 켜기
@@ -69,11 +69,11 @@ ark merge "$PROPOSAL_ID"
 
 ## npm 패키지 준비하기
 
-네 지원 환경에서 같은 소스 버전을 빌드합니다. 첫 게시 전에 npm scope와 접근 수준을 정합니다. 각 환경에서 다음 명령을 실행하면 `npm pack --dry-run` 검사를 거친 메인 패키지와 해당 플랫폼 패키지가 생성됩니다.
+네 지원 환경에서 같은 소스 버전을 빌드합니다. 첫 게시 전에 npm 패키지의 접근 수준을 정합니다. 각 환경에서 다음 명령을 실행하면 `npm pack --dry-run` 검사를 거친 메인 패키지와 해당 플랫폼 패키지가 생성됩니다.
 
 ```sh
 cargo build --locked --release
-node npm/pack.mjs "@${SCOPE}" target/release/ark target/npm
+node npm/pack.mjs @leedonggyu1848 target/release/ark target/npm
 ```
 
 플랫폼 tarball 네 개를 먼저 게시합니다. 각 지원 환경에서 해당 패키지를 설치할 수 있는지 확인합니다. 메인 tarball 하나를 게시한 뒤 새 npm prefix에서 `npm install -g`와 `ark init`을 실행합니다.

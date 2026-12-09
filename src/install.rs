@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::files::{Directory, Snapshot};
 use crate::project::Project;
+use crate::turn;
 
 const AGY_GROUP: &str = "ark-retrospective";
 const STATUS_MESSAGE: &str = "ark retrospective";
@@ -18,7 +19,33 @@ pub enum Agent {
     Agy,
 }
 
+/// The ark hook roles. Each agent maps them to its own native event names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum HookEvent {
+    /// Records when the user's turn started.
+    TurnStart,
+    /// Decides whether the finished turn gets a retrospective.
+    Stop,
+}
+
+/// Returns the native events where ark registers a hook for `agent`, in installation order.
+pub fn ark_events(agent: Agent) -> [(&'static str, HookEvent); 2] {
+    let start = match agent {
+        Agent::Claude | Agent::Codex => "UserPromptSubmit",
+        Agent::Agy => "PreInvocation",
+    };
+    [(start, HookEvent::TurnStart), ("Stop", HookEvent::Stop)]
+}
+
 impl Agent {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+
     fn config(self) -> (&'static str, &'static str) {
         match self {
             Self::Claude => (".claude", "settings.json"),
@@ -27,19 +54,27 @@ impl Agent {
         }
     }
 
-    fn handler(self, executable: &str) -> Value {
+    fn handler(self, executable: &str, event: HookEvent) -> Value {
         let quoted = shell_quote(executable);
-        match self {
-            Self::Claude => json!({
+        match (self, event) {
+            (Self::Claude, HookEvent::Stop) => json!({
                 "type": "command", "command": executable, "args": ["hook"],
                 "statusMessage": STATUS_MESSAGE,
             }),
-            Self::Codex => json!({
+            (Self::Claude, HookEvent::TurnStart) => json!({
+                "type": "command", "command": executable,
+                "args": ["hook", "--event", "turn-start"],
+            }),
+            (Self::Codex, HookEvent::Stop) => json!({
                 "type": "command", "command": format!("{quoted} hook --agent codex"),
                 "statusMessage": STATUS_MESSAGE,
             }),
-            Self::Agy => json!({
+            (Self::Agy, HookEvent::Stop) => json!({
                 "type": "command", "command": format!("{quoted} hook --agent agy"),
+            }),
+            (Self::Codex | Self::Agy, HookEvent::TurnStart) => json!({
+                "type": "command",
+                "command": format!("{quoted} hook --agent {} --event turn-start", self.name()),
             }),
         }
     }
@@ -57,6 +92,13 @@ pub fn launcher() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// An ark hook handler expected in a native event.
+struct Expected {
+    event: &'static str,
+    role: HookEvent,
+    handler: Value,
+}
+
 fn read_config(root: &Directory, agent: Agent) -> Result<Option<Snapshot>> {
     let (dir_name, filename) = agent.config();
     let Some(directory) = root.child(dir_name, false)? else {
@@ -70,15 +112,29 @@ fn parse_config(contents: &[u8], path: &Path) -> Result<Map<String, Value>> {
         .with_context(|| format!("parse {} as a JSON object", path.display()))
 }
 
-fn expected_handler(agent: Agent) -> Result<Value> {
+fn expected_handlers(agent: Agent) -> Result<Vec<Expected>> {
     let executable = launcher()?;
-    Ok(agent.handler(
-        executable
-            .to_str()
-            .context("the ark executable path is not UTF-8")?,
-    ))
+    let executable = executable
+        .to_str()
+        .context("the ark executable path is not UTF-8")?;
+    Ok(ark_events(agent)
+        .into_iter()
+        .map(|(event, role)| Expected {
+            event,
+            role,
+            handler: agent.handler(executable, role),
+        })
+        .collect())
 }
 
+fn stop_index(agent: Agent) -> usize {
+    ark_events(agent)
+        .iter()
+        .position(|(_, role)| *role == HookEvent::Stop)
+        .expect("every agent has a Stop hook")
+}
+
+/// Reports whether the project's Stop hook runs this ark executable.
 pub fn is_configured(root: &Path, agent: Agent) -> Result<bool> {
     let root = Directory::open(root)?;
     let Some(snapshot) = read_config(&root, agent)? else {
@@ -87,7 +143,8 @@ pub fn is_configured(root: &Path, agent: Agent) -> Result<bool> {
     let (dir_name, filename) = agent.config();
     let path = root.path().join(dir_name).join(filename);
     let object = parse_config(&snapshot.contents, &path)?;
-    let expected = expected_handler(agent)?;
+    let expected = expected_handlers(agent)?;
+    let stop = stop_index(agent);
     if agent == Agent::Agy {
         let Some(group) = object.get(AGY_GROUP) else {
             return Ok(false);
@@ -95,20 +152,22 @@ pub fn is_configured(root: &Path, agent: Agent) -> Result<bool> {
         if group.get("enabled").and_then(Value::as_bool) == Some(false) {
             return Ok(false);
         }
-        return Ok(agy_handler(group, &expected)
-            .with_context(|| format!("inspect {}", path.display()))?
-            == &expected);
+        let handlers = agy_handlers(group, &expected)
+            .with_context(|| format!("inspect {}", path.display()))?;
+        return Ok(handlers[stop] == Some(&expected[stop].handler));
     }
     let Some(hooks) = object.get("hooks") else {
         return Ok(false);
     };
-    let Some((group, handler)) = find_installed(hooks, &expected, &path, agent)? else {
+    let found = find_installed(hooks, &expected, &path, agent)?;
+    let Some((group, handler)) = found[stop] else {
         return Ok(false);
     };
-    Ok(hooks["Stop"][group]["hooks"][handler] == expected)
+    Ok(hooks["Stop"][group]["hooks"][handler] == expected[stop].handler)
 }
 
-pub fn install(project: &Project, agent: Agent) -> Result<()> {
+/// Installs the ark hooks after approval and saves the turn duration threshold.
+pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Result<()> {
     let (dir_name, filename) = agent.config();
     let settings_path = project.root.path().join(dir_name).join(filename);
     let existing = read_config(&project.root, agent)?;
@@ -117,7 +176,7 @@ pub fn install(project: &Project, agent: Agent) -> Result<()> {
         Some(contents) => parse_config(contents, &settings_path)?,
         None => Map::new(),
     };
-    let expected = expected_handler(agent)?;
+    let expected = expected_handlers(agent)?;
     let previous = match agent {
         Agent::Agy => prepare_agy(&mut settings, &expected)?,
         Agent::Claude | Agent::Codex => {
@@ -125,24 +184,37 @@ pub fn install(project: &Project, agent: Agent) -> Result<()> {
         }
     };
 
-    if previous.as_ref() == Some(&expected) {
-        print_configured(agent, &settings_path);
-        return Ok(());
+    let changes = expected
+        .iter()
+        .zip(&previous)
+        .filter(|(expected, previous)| previous.as_ref() != Some(&expected.handler))
+        .collect::<Vec<_>>();
+    if changes.is_empty() {
+        return finish(project, agent, &settings_path, min_minutes);
     }
-    if let Some(previous) = &previous {
-        println!("Update the ark Stop hook in {}?", settings_path.display());
-        println!("From: {}\nTo: {}", previous["command"], expected["command"]);
-    } else {
-        println!("Add this Stop hook to {}?", settings_path.display());
-        println!("{}", serde_json::to_string_pretty(&expected)?);
+    for (expected, previous) in &changes {
+        let event = expected.event;
+        if let Some(previous) = previous {
+            println!(
+                "Update the ark {event} hook in {}?",
+                settings_path.display()
+            );
+            println!(
+                "From: {}\nTo: {}",
+                previous["command"], expected.handler["command"]
+            );
+        } else {
+            println!("Add this {event} hook to {}?", settings_path.display());
+            println!("{}", serde_json::to_string_pretty(&expected.handler)?);
+        }
     }
-    print!("Save the Stop hook? [y/N] ");
+    print!("Save the hooks? [y/N] ");
     io::stdout().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        if previous.is_some() {
-            println!("Kept the existing Stop hook.");
+        if previous.iter().any(Option::is_some) {
+            println!("Kept the existing hooks.");
         } else {
             println!("Retrospectives are inactive.");
         }
@@ -152,30 +224,39 @@ pub fn install(project: &Project, agent: Agent) -> Result<()> {
     let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
     let directory = project.root.create_child(dir_name)?;
     directory.replace(filename, original, contents.as_bytes())?;
-    print_configured(agent, &settings_path);
-    Ok(())
+    finish(project, agent, &settings_path, min_minutes)
 }
 
-fn print_configured(agent: Agent, path: &Path) {
+fn finish(project: &Project, agent: Agent, path: &Path, min_minutes: Option<u64>) -> Result<()> {
+    let minutes = turn::save_min_minutes(project, min_minutes)?;
     match agent {
         Agent::Claude => println!("Retrospectives are active in {}.", path.display()),
         Agent::Codex => println!(
-            "Stop hook configured in {}. Trust the project and review the hook in Codex /hooks.",
+            "Hooks configured in {}. Trust the project and review the hooks in Codex /hooks.",
             path.display()
         ),
         Agent::Agy => println!(
-            "Stop hook configured in {}. Check /hooks in Antigravity.",
+            "Hooks configured in {}. Check /hooks in Antigravity.",
             path.display()
         ),
     }
+    if minutes == 0 {
+        println!("A retrospective runs after every turn.");
+    } else {
+        println!(
+            "A retrospective runs when a turn takes at least {minutes} minute(s), \
+             measured from the prompt to the end of the turn, including time spent waiting for permission approval."
+        );
+    }
+    Ok(())
 }
 
 fn prepare_grouped(
     object: &mut Map<String, Value>,
-    expected: &Value,
+    expected: &[Expected],
     path: &Path,
     agent: Agent,
-) -> Result<Option<Value>> {
+) -> Result<Vec<Option<Value>>> {
     if agent == Agent::Claude
         && let Some(disabled) = object.get("disableAllHooks")
     {
@@ -185,62 +266,105 @@ fn prepare_grouped(
         ensure!(!disabled, "{}: disableAllHooks is true", path.display());
     }
     let hooks = object.entry("hooks").or_insert_with(|| json!({}));
-    if let Some((group, handler)) = find_installed(hooks, expected, path, agent)? {
-        let entry = &mut hooks["Stop"][group]["hooks"][handler];
-        return Ok(Some(std::mem::replace(entry, expected.clone())));
+    let found = find_installed(hooks, expected, path, agent)?;
+    let mut previous = Vec::with_capacity(expected.len());
+    for (expected, found) in expected.iter().zip(found) {
+        let Some((group, handler)) = found else {
+            previous.push(None);
+            continue;
+        };
+        let entry = &mut hooks[expected.event][group]["hooks"][handler];
+        previous.push(Some(std::mem::replace(entry, expected.handler.clone())));
     }
-    hooks
-        .as_object_mut()
-        .expect("validated hooks")
-        .entry("Stop")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .expect("validated Stop hook groups")
-        .push(json!({ "hooks": [expected] }));
-    Ok(None)
+    for (expected, previous) in expected.iter().zip(&previous) {
+        if previous.is_some() {
+            continue;
+        }
+        hooks
+            .as_object_mut()
+            .expect("validated hooks")
+            .entry(expected.event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("validated hook groups")
+            .push(json!({ "hooks": [expected.handler] }));
+    }
+    Ok(previous)
 }
 
-fn prepare_agy(object: &mut Map<String, Value>, expected: &Value) -> Result<Option<Value>> {
+fn prepare_agy(
+    object: &mut Map<String, Value>,
+    expected: &[Expected],
+) -> Result<Vec<Option<Value>>> {
     let Some(group) = object.get_mut(AGY_GROUP) else {
-        object.insert(AGY_GROUP.to_owned(), json!({"Stop": [expected]}));
-        return Ok(None);
+        let group = expected
+            .iter()
+            .map(|expected| (expected.event.to_owned(), json!([expected.handler])))
+            .collect::<Map<_, _>>();
+        object.insert(AGY_GROUP.to_owned(), Value::Object(group));
+        return Ok(vec![None; expected.len()]);
     };
-    let previous = agy_handler(group, expected)?.clone();
-    group["Stop"][0] = expected.clone();
-    Ok(Some(previous))
+    let previous = agy_handlers(group, expected)?
+        .into_iter()
+        .map(|handler| handler.cloned())
+        .collect();
+    for expected in expected {
+        group[expected.event] = json!([expected.handler]);
+    }
+    Ok(previous)
 }
 
-fn agy_handler<'a>(group: &'a Value, expected: &Value) -> Result<&'a Value> {
+/// Returns the existing ark handler for each expected event in the Antigravity group.
+/// The Stop handler is required; older installations have no turn start handler.
+fn agy_handlers<'a>(group: &'a Value, expected: &[Expected]) -> Result<Vec<Option<&'a Value>>> {
+    ensure!(
+        group.is_object(),
+        "the {AGY_GROUP} hook group must be an object"
+    );
     ensure!(
         group
             .get("enabled")
             .is_none_or(|v| v.as_bool() == Some(true)),
         "the {AGY_GROUP} hook group is disabled or has an invalid enabled flag"
     );
-    let entries = group
-        .get("Stop")
-        .and_then(Value::as_array)
-        .with_context(|| format!("existing {AGY_GROUP} group has no Stop handlers"))?;
-    let [entry] = entries.as_slice() else {
-        bail!("expected exactly one Stop handler in the existing {AGY_GROUP} group");
-    };
     ensure!(
-        matches_except_launcher(entry, expected, Agent::Agy),
-        "unexpected Stop handler in existing {AGY_GROUP} group"
+        group.get("Stop").is_some(),
+        "existing {AGY_GROUP} group has no Stop handlers"
     );
-    Ok(entry)
+    expected
+        .iter()
+        .map(|expected| {
+            let event = expected.event;
+            let Some(entries) = group.get(event) else {
+                return Ok(None);
+            };
+            let entries = entries
+                .as_array()
+                .with_context(|| format!("existing {AGY_GROUP} group has no {event} handlers"))?;
+            let [entry] = entries.as_slice() else {
+                bail!("expected exactly one {event} handler in the existing {AGY_GROUP} group");
+            };
+            ensure!(
+                matches_except_launcher(entry, expected, Agent::Agy),
+                "unexpected {event} handler in existing {AGY_GROUP} group"
+            );
+            Ok(Some(entry))
+        })
+        .collect()
 }
 
+/// Finds the ark handler for each expected event, as (group, handler) indexes.
+/// Any other ark handler, in any event, is an error.
 fn find_installed(
     hooks: &Value,
-    expected: &Value,
+    expected: &[Expected],
     path: &Path,
     agent: Agent,
-) -> Result<Option<(usize, usize)>> {
+) -> Result<Vec<Option<(usize, usize)>>> {
     let hooks = hooks
         .as_object()
         .with_context(|| format!("{}: hooks must be an object", path.display()))?;
-    let mut found = None;
+    let mut found = vec![None; expected.len()];
     for (event, groups) in hooks {
         let groups = groups
             .as_array()
@@ -262,7 +386,7 @@ fn find_installed(
                     )
                 })?;
             for (handler_index, entry) in entries.iter().enumerate() {
-                if !is_ark(entry, expected) {
+                if !is_ark(entry, expected, agent) {
                     if agent == Agent::Claude {
                         validate_handler(entry).with_context(|| {
                             format!("{}: invalid hooks.{event} handler {entry}", path.display())
@@ -271,30 +395,40 @@ fn find_installed(
                     continue;
                 }
 
-                let matches_stop =
+                let matches_all =
                     matcher.is_none_or(|value| matches!(value.as_str(), Some("" | "*")));
-                if found.is_some()
-                    || event != "Stop"
-                    || !matches_stop
-                    || !matches_except_launcher(entry, expected, agent)
-                {
-                    bail!(
-                        "{}: unexpected ark hook in {event} (matcher: {})\nFound: {}\nExpected in Stop: {}",
-                        path.display(),
-                        matcher.unwrap_or(&Value::Null),
-                        serde_json::to_string_pretty(entry)?,
-                        serde_json::to_string_pretty(expected)?,
-                    );
+                let slot = expected.iter().position(|expected| {
+                    expected.event == event && matches_except_launcher(entry, expected, agent)
+                });
+                match slot {
+                    Some(slot) if matches_all && found[slot].is_none() => {
+                        found[slot] = Some((group_index, handler_index));
+                    }
+                    _ => {
+                        let mut message = format!(
+                            "{}: unexpected ark hook in {event} (matcher: {})\nFound: {}",
+                            path.display(),
+                            matcher.unwrap_or(&Value::Null),
+                            serde_json::to_string_pretty(entry)?,
+                        );
+                        for expected in expected {
+                            message.push_str(&format!(
+                                "\nExpected in {}: {}",
+                                expected.event,
+                                serde_json::to_string_pretty(&expected.handler)?
+                            ));
+                        }
+                        bail!(message);
+                    }
                 }
-                found = Some((group_index, handler_index));
             }
         }
     }
     Ok(found)
 }
 
-fn matches_except_launcher(entry: &Value, expected: &Value, agent: Agent) -> bool {
-    if entry == expected {
+fn matches_except_launcher(entry: &Value, expected: &Expected, agent: Agent) -> bool {
+    if *entry == expected.handler {
         return true;
     }
     let Some(command) = entry["command"].as_str() else {
@@ -312,7 +446,7 @@ fn matches_except_launcher(entry: &Value, expected: &Value, agent: Agent) -> boo
             inner.replace("'\"'\"'", "'")
         }
     };
-    Path::new(&path).is_absolute() && agent.handler(&path) == *entry
+    Path::new(&path).is_absolute() && agent.handler(&path, expected.role) == *entry
 }
 
 fn validate_handler(handler: &Value) -> Result<()> {
@@ -349,8 +483,14 @@ fn validate_handler(handler: &Value) -> Result<()> {
     Ok(())
 }
 
-fn is_ark(entry: &Value, expected: &Value) -> bool {
+fn is_ark(entry: &Value, expected: &[Expected], agent: Agent) -> bool {
     if entry.get("statusMessage").and_then(Value::as_str) == Some(STATUS_MESSAGE) {
+        return true;
+    }
+    if expected
+        .iter()
+        .any(|expected| matches_except_launcher(entry, expected, agent))
+    {
         return true;
     }
     let Some(command) = entry.get("command").and_then(Value::as_str) else {
@@ -358,7 +498,9 @@ fn is_ark(entry: &Value, expected: &Value) -> bool {
     };
     let arguments = entry.get("args").and_then(Value::as_array);
     let is_ark_path = |path: &str| {
-        expected["command"].as_str() == Some(path)
+        expected
+            .iter()
+            .any(|expected| expected.handler["command"].as_str() == Some(path))
             || Path::new(path).file_name().and_then(|name| name.to_str()) == Some("ark")
     };
     if is_ark_path(command) {
@@ -366,9 +508,10 @@ fn is_ark(entry: &Value, expected: &Value) -> bool {
             .is_some_and(|arguments| arguments.first().and_then(Value::as_str) == Some("hook"));
     }
 
-    command
-        .rsplit_once(char::is_whitespace)
-        .is_some_and(|(path, argument)| {
-            argument == "hook" && is_ark_path(path.trim_end().trim_matches(['\'', '"']))
-        })
+    command.match_indices("hook").any(|(index, word)| {
+        let (before, after) = (&command[..index], &command[index + word.len()..]);
+        before.ends_with(char::is_whitespace)
+            && after.chars().next().is_none_or(char::is_whitespace)
+            && is_ark_path(before.trim_end().trim_matches(['\'', '"']))
+    })
 }

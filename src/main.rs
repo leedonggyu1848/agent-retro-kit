@@ -4,6 +4,7 @@ mod install;
 mod project;
 mod proposals;
 mod retro;
+mod turn;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
-use crate::install::Agent;
+use crate::install::{Agent, HookEvent};
 use crate::project::Project;
 use crate::proposals::Store;
 
@@ -29,6 +30,11 @@ enum Command {
     Init {
         #[arg(long, value_enum, default_value = "claude")]
         agent: Agent,
+        /// Run a retrospective only when a turn takes at least N minutes, counted from the
+        /// prompt to the end of the turn, including permission waits. 0 runs one every turn.
+        /// Defaults to the saved value, or 5 on first setup.
+        #[arg(long, value_name = "N")]
+        min_minutes: Option<u64>,
     },
     #[command(about = "Print retrospective instructions for the current task")]
     Retro {
@@ -48,6 +54,8 @@ enum Command {
     Hook {
         #[arg(long, value_enum, default_value = "claude")]
         agent: Agent,
+        #[arg(long, value_enum, default_value = "stop")]
+        event: HookEvent,
     },
     #[command(hide = true)]
     Draft {
@@ -76,8 +84,8 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command) -> Result<()> {
-    if let Command::Hook { agent } = command {
-        return hook::run(agent);
+    if let Command::Hook { agent, event } = command {
+        return hook::run(agent, event);
     }
     let project = Project::current()?;
     let proposal_store = |id| {
@@ -85,7 +93,7 @@ fn run(command: Command) -> Result<()> {
             .with_context(|| format!("no retrospective state for {id} in this project"))
     };
     match command {
-        Command::Init { agent } => install::install(&project, agent),
+        Command::Init { agent, min_minutes } => install::install(&project, agent, min_minutes),
         Command::Retro { task_key } => retro::print(&project, task_key),
         Command::List => Store::list(&project),
         Command::Show { id } => proposal_store(id)?.show(id),

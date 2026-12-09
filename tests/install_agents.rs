@@ -73,8 +73,19 @@ fn native_installers_preserve_existing_hooks_and_relocate_after_approval() {
         assert_eq!(command, format!("{quoted} hook --agent {agent}"));
         if agent == "codex" {
             updated["hooks"]["Stop"].as_array_mut().unwrap().pop();
+            let start = updated["hooks"].as_object_mut().unwrap();
+            let start = start.remove("UserPromptSubmit").unwrap();
+            assert_eq!(
+                start[0]["hooks"][0]["command"],
+                format!("{quoted} hook --agent codex --event turn-start")
+            );
         } else {
-            updated.as_object_mut().unwrap().remove("ark-retrospective");
+            let group = updated.as_object_mut().unwrap();
+            let group = group.remove("ark-retrospective").unwrap();
+            assert_eq!(
+                group["PreInvocation"][0]["command"],
+                format!("{quoted} hook --agent agy --event turn-start")
+            );
         }
         assert_eq!(updated, original);
     }
@@ -96,4 +107,42 @@ fn preserves_a_disabled_antigravity_group_and_codex_settings_symlinks() {
     std::os::unix::fs::symlink(external.path(), root.join(".codex")).unwrap();
     assert!(!init(root, "codex", &launcher, "").status.success());
     assert!(!external.path().join("hooks.json").exists());
+}
+
+#[test]
+fn reinit_adds_the_antigravity_turn_start_hook_without_duplicating_stop() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let launcher = root.join("ark");
+    let agy = root.join(".agents");
+    fs::create_dir(&agy).unwrap();
+    let config = agy.join("hooks.json");
+    let stop =
+        json!({"type": "command", "command": format!("'{}' hook --agent agy", launcher.display())});
+    fs::write(
+        &config,
+        json!({"ark-retrospective": {"Stop": [stop]}}).to_string(),
+    )
+    .unwrap();
+
+    let output = init(root, "agy", &launcher, "y\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Add this PreInvocation hook") && !stdout.contains("Stop hook"));
+    let installed = fs::read_to_string(&config).unwrap();
+    let group: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(group["ark-retrospective"]["Stop"], json!([stop]));
+    assert_eq!(
+        group["ark-retrospective"]["PreInvocation"][0]["command"],
+        format!(
+            "'{}' hook --agent agy --event turn-start",
+            launcher.display()
+        )
+    );
+    assert!(init(root, "agy", &launcher, "").status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), installed);
 }

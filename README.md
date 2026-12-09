@@ -20,15 +20,30 @@ npm install -g @leedonggyu1848/agent-retro-kit
 
 ## 프로젝트에서 자동 회고 켜기
 
-프로젝트 루트에서 사용하는 에이전트에 맞는 명령을 실행합니다. 표시된 Stop hook을 확인하고 `y`를 입력합니다.
+프로젝트 루트에서 사용하는 에이전트에 맞는 명령을 실행합니다. 표시된 턴 시작 hook과 Stop hook을 확인하고 `y`를 입력합니다.
 
 | 에이전트 | 설치 명령 | 확인 방법 |
 | --- | --- | --- |
-| Claude Code 2.1.196 이상 | `ark init` | `.claude/settings.json`에 Stop hook이 등록됩니다. 이미 열려 있는 세션을 다시 시작합니다. |
-| Codex CLI | `ark init --agent codex` | 프로젝트를 신뢰한 뒤 Codex의 `/hooks`에서 `.codex/hooks.json`의 hook을 검토하고 신뢰합니다. |
-| Antigravity CLI | `ark init --agent agy` | `agy`의 `/hooks`에서 `.agents/hooks.json`에 등록된 `ark-retrospective` 그룹을 확인합니다. |
+| Claude Code 2.1.196 이상 | `ark init` | `.claude/settings.json`에 `UserPromptSubmit` hook과 Stop hook이 등록됩니다. 이미 열려 있는 세션을 다시 시작합니다. |
+| Codex CLI | `ark init --agent codex` | 프로젝트를 신뢰한 뒤 Codex의 `/hooks`에서 `.codex/hooks.json`의 `UserPromptSubmit` hook과 Stop hook을 검토하고 신뢰합니다. |
+| Antigravity CLI | `ark init --agent agy` | `agy`의 `/hooks`에서 `.agents/hooks.json`의 `ark-retrospective` 그룹에 `PreInvocation` hook과 Stop hook이 있는지 확인합니다. |
 
-`ark` 설치 경로가 바뀌면 해당 에이전트의 설치 명령을 다시 실행합니다. 이전 경로와 새 경로를 확인하고 갱신을 승인합니다. Codex에서는 변경된 hook도 검토합니다.
+회고는 턴이 기준 시간 이상 걸렸을 때만 시작합니다. 기준은 `--min-minutes`로 정합니다.
+
+| 옵션 | 의미 | 기본값 | 0일 때 |
+| --- | --- | --- | --- |
+| `--min-minutes <N>` | 턴이 N분 이상 걸리면 회고 | 5 | 매 턴 회고 |
+
+```sh
+ark init --min-minutes 10
+```
+
+- 경과 시간은 사용자가 메시지를 보낸 시각부터 에이전트가 턴을 끝낸 시각까지입니다. 권한 승인을 기다린 시간도 포함됩니다.
+- 기준보다 짧은 턴은 작업을 기록하지 않고 회고 없이 끝납니다. hook을 설치한 직후의 첫 턴처럼 시작 시각 기록이 없으면 회고합니다.
+- 설정은 프로젝트의 `.ark/config.json`에 저장됩니다. `init` 출력의 마지막 줄에서 적용된 기준을 확인합니다. 옵션 없이 다시 `init`하면 저장된 값을 유지하고, 처음 설치할 때는 5분을 씁니다.
+- Antigravity 서브에이전트 대화에서는 회고하지 않습니다. 서브에이전트가 끝난 뒤 메인 에이전트가 다시 실행되어도 시작 시각은 사용자가 메시지를 보낸 시점으로 유지됩니다.
+
+`ark` 설치 경로가 바뀌면 해당 에이전트의 설치 명령을 다시 실행합니다. 이전 경로와 새 경로를 확인하고 갱신을 승인합니다. Codex에서는 변경된 hook도 검토합니다. Stop hook만 있는 기존 설치에서 다시 `init`하면 턴 시작 hook만 추가되고 Stop hook은 그대로 남습니다.
 
 ## 다른 에이전트에서 회고 시작하기
 

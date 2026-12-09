@@ -122,7 +122,8 @@ fn task_id(response: &str) -> String {
 }
 
 fn context_task_id(context: &str) -> String {
-    assert!(context.contains("Inspect the project root AGENTS.md"));
+    assert!(context.contains("Edit one existing file: the project root AGENTS.md"));
+    assert!(context.contains("cuts tokens or time"));
     assert!(context.contains(".agents/skills/<name>/SKILL.md"));
     for path in ["CLAUDE.md", "GEMINI.md", ".claude/skills/"] {
         assert!(!context.contains(path));

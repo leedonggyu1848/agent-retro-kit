@@ -30,18 +30,24 @@ pub fn instructions(project: &Project, task: Task) -> Result<Option<String>> {
         .to_str()
         .context("the ark executable path is not UTF-8")?;
     let context = format!(
-        "Perform a short retrospective on the work you just completed. Could one change to an existing project instruction or skill prevent a problem you observed in this task?
-If there is no concrete evidence, finish without creating a proposal.
-If there is evidence, write the next action you verified during the task. If a rule already covers the same point, edit that sentence.
-Inspect the project root AGENTS.md and any relevant .agents/skills/<name>/SKILL.md. Choose one existing file whose scope matches the rule. If none exists, finish without creating a proposal.
+        "Perform a short retrospective on the task you just finished. Propose at most one change that clearly cuts tokens or time the next time similar work is done.
+
+1. Find waste. Name one part of this task that wasted effort: rereading the same files, rerunning failed commands, asking the user what the project could have answered, an error caught only in review, or redone work. If you cannot state its size (repeats, rough tokens or minutes), finish without a proposal.
+2. Pick the fix. Use the first option that applies:
+   - A rule a machine can check: have a lint, test, script, or CI check enforce it, and add one line saying when to run the command. If the script or rule does not exist yet, put its content in the reason.
+   - A repeated multi-step procedure: wrap it in one command and point to that command.
+   - A procedure that needs judgment: edit the sentence that covers it, or add one.
+   - No existing file fits and the procedure will recur: do not create a proposal. Suggest a new skill in your final reply with its name, when to use it, and its steps.
+3. Edit one existing file: the project root AGENTS.md or the matching .agents/skills/<name>/SKILL.md. Every line is read on every task, so when you add a line, remove one that is no longer needed if you can.
+
 Run the following commands from the project root {}. Replace <path> with the target's quoted project-relative path.
 
 {} draft --task {id} <path>
 
 The command prints an editable copy. Edit only that copy. Its parent directory name is the proposal ID.
-Submit the copy using this command, with a short title and a reason that states what happened and how the edit would prevent it.
+Submit the copy with a short title and a reason that states the waste and its size, how the change removes it, and how to confirm the effect.
 
-{} submit <proposal-id> --title '<title>' --reason '<observed problem and reason>'
+{} submit <proposal-id> --title '<title>' --reason '<waste, fix, and how to confirm>'
 
 Leave the proposal pending for the user to review. Finish the task after the retrospective.
 ",

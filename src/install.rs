@@ -106,6 +106,8 @@ struct CreatedContainers {
     file: bool,
     hooks: bool,
     events: Vec<String>,
+    #[serde(default)]
+    directory: Option<(u64, u64)>,
 }
 
 fn ownership_name(agent: Agent) -> String {
@@ -278,8 +280,11 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
             created.events.push(event);
         }
     }
+    let (directory, made_directory) = project.root.create_child_tracked(dir_name)?;
+    if made_directory {
+        created.directory = Some(directory.identity()?);
+    }
     let ownership_contents = serde_json::to_vec(&created)?;
-    let directory = project.root.create_child(dir_name)?;
     directory.replace_then(filename, original, contents.as_bytes(), || {
         let old = ownership.as_ref().map(|file| file.contents.as_slice());
         if old == Some(&ownership_contents) {
@@ -370,6 +375,14 @@ pub fn uninstall(project: &Project, agent: Agent) -> Result<()> {
     };
     if delete_file {
         directory.remove_then(filename, &snapshot.contents, clear_ownership)?;
+        if let Some(identity) = created.directory
+            && let Err(error) = project.root.remove_empty_child(dir_name, identity)
+        {
+            eprintln!(
+                "ark: clean up {}: {error:#}",
+                project.root.path().join(dir_name).display()
+            );
+        }
     } else {
         let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
         directory.replace_then(
@@ -402,7 +415,7 @@ fn remove_agy(
             group.remove(entry.event);
         }
     }
-    if group.is_empty() && !removed.is_empty() {
+    if group.keys().all(|key| key == "enabled") && !removed.is_empty() {
         settings.remove(AGY_GROUP);
     }
 }

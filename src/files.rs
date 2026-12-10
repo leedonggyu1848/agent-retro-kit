@@ -60,13 +60,21 @@ impl Directory {
     }
 
     pub fn child(&self, name: impl AsRef<OsStr>, create: bool) -> Result<Option<Self>> {
-        let name = name.as_ref();
+        self.open_child(name.as_ref(), create)
+            .map(|child| child.map(|(dir, _)| dir))
+    }
+
+    fn open_child(&self, name: &OsStr, create: bool) -> Result<Option<(Self, bool)>> {
         let path = self.path.join(name);
+        let mut created = false;
         let fd = match openat(&self.fd, name, directory_flags(), Mode::empty()) {
             Err(rustix::io::Errno::NOENT) if create => {
                 match rustix::fs::mkdirat(&self.fd, name, Mode::from_raw_mode(0o755)) {
-                    Ok(()) => rustix::fs::fsync(&self.fd)
-                        .with_context(|| format!("sync {}", self.path.display()))?,
+                    Ok(()) => {
+                        created = true;
+                        rustix::fs::fsync(&self.fd)
+                            .with_context(|| format!("sync {}", self.path.display()))?;
+                    }
                     Err(rustix::io::Errno::EXIST) => {}
                     Err(error) => {
                         return Err(error).with_context(|| format!("create {}", path.display()));
@@ -77,7 +85,7 @@ impl Directory {
             result => result,
         };
         match fd {
-            Ok(fd) => Ok(Some(Self { fd, path })),
+            Ok(fd) => Ok(Some((Self { fd, path }, created))),
             Err(rustix::io::Errno::NOENT) if !create => Ok(None),
             Err(error) => Err(error).with_context(|| {
                 format!(
@@ -89,9 +97,34 @@ impl Directory {
     }
 
     pub fn create_child(&self, name: impl AsRef<OsStr>) -> Result<Self> {
+        self.create_child_tracked(name)
+            .map(|(directory, _)| directory)
+    }
+
+    pub fn create_child_tracked(&self, name: impl AsRef<OsStr>) -> Result<(Self, bool)> {
         let name = name.as_ref();
-        self.child(name, true)?
+        self.open_child(name, true)?
             .with_context(|| format!("create {}", self.path.join(name).display()))
+    }
+
+    pub fn identity(&self) -> Result<(u64, u64)> {
+        let metadata = File::from(self.fd.try_clone()?).metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    pub fn remove_empty_child(&self, name: &str, identity: (u64, u64)) -> Result<()> {
+        let Some(child) = self.child(name, false)? else {
+            return Ok(());
+        };
+        if child.identity()? != identity {
+            return Ok(());
+        }
+        match rustix::fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR) {
+            Ok(()) => rustix::fs::fsync(&self.fd)?,
+            Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     pub fn read(&self, name: impl AsRef<OsStr>) -> Result<Option<Snapshot>> {

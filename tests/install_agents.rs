@@ -102,7 +102,7 @@ fn uninstall_restores_the_original_settings_and_preserves_ark_state() {
                     original,
                     "{agent}"
                 ),
-                None => assert!(!config.exists(), "{agent}"),
+                None => assert!(!config.parent().unwrap().exists(), "{agent}"),
             }
             assert_eq!(fs::read(state.join("config.json")).unwrap(), threshold);
             assert_eq!(
@@ -118,6 +118,60 @@ fn uninstall_restores_the_original_settings_and_preserves_ark_state() {
                     .contains("No ark hooks")
             );
             assert_eq!(fs::read(&config).ok(), before);
+        }
+    }
+}
+
+#[test]
+fn uninstall_removes_a_disabled_ark_only_agy_group_and_allows_reinstall() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let launcher = root.join("ark");
+    let config = root.join(".agents/hooks.json");
+    assert_success(&init(root, "agy", &launcher, "y\n"));
+    let mut installed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    installed["ark-retrospective"]["enabled"] = json!(false);
+    fs::write(&config, installed.to_string()).unwrap();
+
+    assert_success(&run(
+        root,
+        &["uninstall", "--agent", "agy"],
+        &launcher,
+        "y\n",
+    ));
+    assert!(!config.exists());
+    assert_success(&init(root, "agy", &launcher, "y\n"));
+    assert!(config.exists());
+}
+
+#[test]
+fn uninstall_keeps_existing_directories_and_directories_with_user_files() {
+    for (agent, config_name) in AGENT_CONFIGS {
+        for existing in [true, false] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let launcher = root.join("ark");
+            let config = root.join(config_name);
+            let directory = config.parent().unwrap();
+            let user_file = directory.join("user-file");
+            if existing {
+                fs::create_dir(directory).unwrap();
+            }
+            assert_success(&init(root, agent, &launcher, "y\n"));
+            if !existing {
+                fs::write(&user_file, "keep").unwrap();
+            }
+            assert_success(&run(
+                root,
+                &["uninstall", "--agent", agent],
+                &launcher,
+                "y\n",
+            ));
+            assert!(!config.exists());
+            assert!(directory.is_dir());
+            if !existing {
+                assert_eq!(fs::read_to_string(user_file).unwrap(), "keep");
+            }
         }
     }
 }

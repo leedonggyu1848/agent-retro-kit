@@ -1,0 +1,92 @@
+# Publishes the npm packages when a version tag (v0.1.1) is pushed.
+# npm authenticates this workflow through trusted publishing (OIDC), so no token or OTP is needed.
+# Each of the five packages must list this repository and release.yml as its trusted publisher on npmjs.com.
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+          - platform: darwin-x64
+            runner: macos-15-intel
+          - platform: darwin-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Check that the tag matches the binary version
+        run: test "$(target/release/ark --version)" = "ark ${GITHUB_REF_NAME#v}"
+      - name: Pack npm packages
+        run: |
+          node npm/pack.mjs @leedonggyu1848 target/release/ark target/release-npm
+          # Every build packs the main package; keep the copy from one platform only.
+          if [ "${{ matrix.platform }}" != linux-x64 ]; then
+            rm target/release-npm/leedonggyu1848-agent-retro-kit-[0-9]*.tgz
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-${{ matrix.platform }}
+          path: target/release-npm/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Install an npm version that supports trusted publishing
+        run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: npm-*
+          merge-multiple: true
+          path: dist
+      - name: Publish platform packages, then the main package
+        run: |
+          publish() {
+            manifest=$(tar -xzOf "$1" package/package.json)
+            name=$(node -p 'JSON.parse(process.argv[1]).name' "$manifest")
+            version=$(node -p 'JSON.parse(process.argv[1]).version' "$manifest")
+            if [ -n "$(npm view "$name@$version" version 2>/dev/null)" ]; then
+              echo "$name@$version is already published"
+            else
+              npm publish "$1" --access public
+            fi
+          }
+          for package in dist/leedonggyu1848-agent-retro-kit-[a-z]*.tgz; do publish "$package"; done
+          publish dist/leedonggyu1848-agent-retro-kit-[0-9]*.tgz

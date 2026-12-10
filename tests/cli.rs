@@ -1424,3 +1424,154 @@ fn ui_serves_pending_proposals_only_to_its_own_page() {
     let own_origin = ("Origin", format!("http://127.0.0.1:{}", ui.port));
     assert_eq!(ui.api(&[token(), own_origin]).0, 200);
 }
+
+fn set_record(project: &Project, id: &str, change: impl FnOnce(&mut Value)) {
+    let record = format!(".ark/proposals/{id}/proposal.json");
+    let mut state: Value = serde_json::from_str(&project.read(&record)).unwrap();
+    change(&mut state);
+    project.write(&record, &state.to_string());
+}
+
+#[test]
+fn history_and_stats_report_an_empty_project() {
+    let project = Project::new();
+    assert_eq!(
+        stdout(project.run(&["history"], "")),
+        "No processed proposals.\n"
+    );
+    assert_eq!(
+        stdout(project.run(&["stats"], "")),
+        "No submitted proposals.\n"
+    );
+    assert!(!project.path(".ark").exists());
+
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("pending");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Pending");
+    assert_eq!(
+        stdout(project.run(&["history"], "")),
+        "No processed proposals.\n"
+    );
+    assert_eq!(
+        stdout(project.run(&["history", "--target", "AGENTS.md"], "")),
+        "No processed proposals for AGENTS.md.\n"
+    );
+    assert_eq!(
+        stdout(project.run(&["stats", "--target", ".agents/skills/x/SKILL.md"], "")),
+        "No submitted proposals for .agents/skills/x/SKILL.md.\n"
+    );
+}
+
+#[test]
+fn history_lists_processed_proposals_in_processing_order() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let ids =
+        ["first", "second", "third", "legacy", "pending", "draft"].map(|key| project.task(key));
+    let [first, second, third, legacy, pending, draft] = &ids;
+    project.proposal(first, "AGENTS.md", "Run cargo test.\n", "First");
+    project.proposal(
+        second,
+        ".agents/skills/docs/SKILL.md",
+        "Read the docs twice.\n",
+        "Second",
+    );
+    project.proposal(third, "AGENTS.md", "Run cargo test twice.\n", "Third");
+    project.proposal(legacy, "AGENTS.md", "Run cargo test thrice.\n", "Legacy");
+    project.proposal(pending, "AGENTS.md", "Run cargo check.\n", "Pending");
+    stdout(project.run(&["draft", "--task", draft, "AGENTS.md"], ""));
+
+    stdout(project.run(&["merge", first], ""));
+    stdout(project.run(&["merge", second], ""));
+    stdout(project.run(&["reject", third], ""));
+    stdout(project.run(&["reject", legacy], ""));
+    let record: Value =
+        serde_json::from_str(&project.read(&format!(".ark/proposals/{first}/proposal.json")))
+            .unwrap();
+    let now = record["processed_at"].as_u64().unwrap();
+    assert!(now.abs_diff(unix_now()) < 60);
+
+    // Processing order differs from ID order, and the legacy record has no time.
+    for (id, time) in [
+        (first, 1_796_871_845u64),
+        (second, 1_796_871_900),
+        (third, 1_796_871_800),
+    ] {
+        set_record(&project, id, |state| state["processed_at"] = json!(time));
+    }
+    set_record(&project, legacy, |state| {
+        state.as_object_mut().unwrap().remove("processed_at");
+    });
+    let legacy_record = project.read(&format!(".ark/proposals/{legacy}/proposal.json"));
+    let agents = project.read("AGENTS.md");
+    let pending_list = stdout(project.run(&["list"], ""));
+
+    assert_eq!(
+        stdout(project.run(&["history"], "")),
+        format!(
+            "unknown\trejected\t{legacy}\tLegacy\tAGENTS.md\n\
+             2026-12-10T03:03:20Z\trejected\t{third}\tThird\tAGENTS.md\n\
+             2026-12-10T03:04:05Z\tmerged\t{first}\tFirst\tAGENTS.md\n\
+             2026-12-10T03:05:00Z\tmerged\t{second}\tSecond\t.agents/skills/docs/SKILL.md\n"
+        )
+    );
+    assert_eq!(
+        stdout(project.run(
+            &["history", "--target", "./.agents/skills/docs/SKILL.md"],
+            ""
+        )),
+        format!("2026-12-10T03:05:00Z\tmerged\t{second}\tSecond\t.agents/skills/docs/SKILL.md\n")
+    );
+    assert!(stdout(project.run(&["show", legacy], "")).contains("[rejected]"));
+
+    // Read commands leave records, targets, and the pending list unchanged.
+    stdout(project.run(&["stats"], ""));
+    assert_eq!(
+        project.read(&format!(".ark/proposals/{legacy}/proposal.json")),
+        legacy_record
+    );
+    assert_eq!(project.read("AGENTS.md"), agents);
+    assert_eq!(stdout(project.run(&["list"], "")), pending_list);
+    assert_eq!(pending_list, format!("{pending}\tPending\tAGENTS.md\n"));
+}
+
+#[test]
+fn stats_count_proposals_per_target() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let ids = ["a", "b", "c", "d", "e"].map(|key| project.task(key));
+    let [a, b, c, d, e] = &ids;
+    project.proposal(a, "AGENTS.md", "Run cargo test.\n", "A");
+    project.proposal(b, "AGENTS.md", "Run cargo test twice.\n", "B");
+    project.proposal(c, "AGENTS.md", "Run cargo check.\n", "C");
+    project.proposal(d, "AGENTS.md", "Run cargo fmt.\n", "D");
+    project.proposal(
+        e,
+        ".agents/skills/docs/SKILL.md",
+        "Read the docs twice.\n",
+        "E",
+    );
+    stdout(project.run(&["merge", a], ""));
+    stdout(project.run(&["reject", b], ""));
+    stdout(project.run(&["reject", c], ""));
+    stdout(project.run(
+        &["draft", "--task", &project.task("draft"), "AGENTS.md"],
+        "",
+    ));
+
+    const HEADER: &str = "target\ttotal\tpending\tmerged\trejected\tmerge rate\treject rate\n";
+    assert_eq!(
+        stdout(project.run(&["stats"], "")),
+        format!(
+            "{HEADER}\
+             .agents/skills/docs/SKILL.md\t1\t1\t0\t0\t-\t-\n\
+             AGENTS.md\t4\t1\t1\t2\t33%\t67%\n"
+        )
+    );
+    assert_eq!(
+        stdout(project.run(&["stats", "--target", "AGENTS.md"], "")),
+        format!("{HEADER}AGENTS.md\t4\t1\t1\t2\t33%\t67%\n")
+    );
+}

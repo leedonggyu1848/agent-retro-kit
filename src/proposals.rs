@@ -9,7 +9,7 @@ use similar::TextDiff;
 use uuid::Uuid;
 
 use crate::files::Directory;
-use crate::project::{Project, text_file};
+use crate::project::{Project, check_new_skill, new_skill_template, text_file};
 use crate::rebase;
 
 pub const STATE_DIRECTORY: &str = ".ark";
@@ -53,7 +53,12 @@ impl Task {
 struct Proposal {
     task: Task,
     path: PathBuf,
+    /// The target as it was when the proposal was drafted. Empty for a new file.
     base: String,
+    /// Whether the proposal creates a skill file that did not exist when it was drafted.
+    /// Records written before new files could be proposed omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    new_file: bool,
     #[serde(flatten)]
     state: State,
 }
@@ -116,6 +121,9 @@ pub struct PendingProposal {
     pub id: Uuid,
     pub title: String,
     pub path: PathBuf,
+    /// Whether merging the proposal creates `path`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub new_file: bool,
 }
 
 /// The reviewable contents of one submitted proposal.
@@ -127,6 +135,8 @@ pub struct ProposalDetail {
     pub diff: String,
     /// Whether a person replaced the submitted contents with `ark edit`.
     pub edited: bool,
+    /// Whether merging the proposal creates `path`.
+    pub new_file: bool,
 }
 
 /// What `ark edit` read from a pending proposal before opening an editor.
@@ -290,7 +300,7 @@ impl Store {
 
     pub fn draft(&self, project: &Project, id: Uuid, path: &Path) -> Result<()> {
         let task = self.task(id)?;
-        let base = project.read_target(path)?;
+        let base = project.read_target_or_new(path)?;
         let proposals = self.directory.create_child(PROPOSAL_DIRECTORY)?;
         let directory = proposals.create_child(id.to_string())?;
         let proposal = match Record::read(&directory)? {
@@ -305,7 +315,8 @@ impl Store {
                 let proposal = Proposal {
                     task,
                     path: path.to_owned(),
-                    base,
+                    new_file: base.is_none(),
+                    base: base.unwrap_or_default(),
                     state: State::Draft,
                 };
                 Record::create(directory, proposal)?
@@ -313,9 +324,14 @@ impl Store {
         };
 
         if proposal.directory.read(EDIT)?.is_none() {
+            let contents = if proposal.proposal.new_file {
+                new_skill_template(Project::validate_new_skill(path)?)
+            } else {
+                proposal.proposal.base.clone()
+            };
             proposal
                 .directory
-                .replace(EDIT, None, proposal.proposal.base.as_bytes())?;
+                .replace(EDIT, None, contents.as_bytes())?;
         }
         println!("{}", proposal.directory.path().join(EDIT).display());
         Ok(())
@@ -340,6 +356,7 @@ impl Store {
             println!("No changes to submit.");
             return Ok(());
         }
+        record.proposal.check_new_file(&contents)?;
 
         record.proposal.state = State::Submitted {
             status: Status::Pending,
@@ -391,6 +408,7 @@ impl Store {
                     id,
                     title: change.title,
                     path: record.proposal.path,
+                    new_file: record.proposal.new_file,
                 });
             }
         }
@@ -482,9 +500,14 @@ impl Store {
             bail!("proposal {id} has not been submitted");
         };
         let path = proposal.path.to_string_lossy();
+        let old = if proposal.new_file {
+            "/dev/null".to_owned()
+        } else {
+            format!("a/{path}")
+        };
         let diff = TextDiff::from_lines(&proposal.base, &change.contents)
             .unified_diff()
-            .header(&format!("a/{path}"), &format!("b/{path}"))
+            .header(&old, &format!("b/{path}"))
             .to_string();
         Ok(ProposalDetail {
             title: change.title,
@@ -493,6 +516,7 @@ impl Store {
             reason: change.reason,
             diff,
             edited: change.edited_at.is_some(),
+            new_file: proposal.new_file,
         })
     }
 
@@ -519,11 +543,16 @@ impl Store {
         );
         record.editable(id)?;
         ensure!(
+            !record.proposal.new_file || !contents.is_empty(),
+            "the edit is empty. Reject proposal {id} instead."
+        );
+        ensure!(
             contents != record.proposal.base,
             "the edit matches {} as it was when the proposal was drafted. \
              Reject proposal {id} instead.",
             record.proposal.path.display()
         );
+        record.proposal.check_new_file(&contents)?;
         let State::Submitted { change, .. } = &mut record.proposal.state else {
             unreachable!("editable proposals are submitted");
         };
@@ -541,6 +570,12 @@ impl Store {
             "proposal {id} is being applied and cannot be rebased. Run `ark merge {id}` or `ark reject {id}` to finish."
         );
         let path = &snapshot.proposal.path;
+        if snapshot.proposal.new_file {
+            return match project.read_target_or_new(path)? {
+                None => Ok(RebaseOutcome::Unchanged),
+                Some(_) => Err(created_error(path, id)),
+            };
+        }
         let current = project.read_target(path)?;
 
         // Release the lock while Git merges, then recheck both inputs before saving.
@@ -581,6 +616,9 @@ impl Store {
     /// Applies a pending proposal and returns the path it was merged into.
     pub fn merge(&self, project: &Project, id: Uuid) -> Result<PathBuf> {
         let mut record = self.record(id)?;
+        if record.proposal.new_file {
+            return Self::merge_new_file(project, record, id);
+        }
         let (status, change) = record.pending(id)?;
         let (directory, name) = if status == Status::Applying {
             project.recovery_target(&record.proposal.path)?
@@ -615,6 +653,31 @@ impl Store {
             change.contents.as_bytes(),
             id,
         )?;
+        record.finish_merge()
+    }
+
+    /// Creates the skill file of a pending proposal and its directories. Fails without
+    /// writing when the file exists, unless an interrupted merge already wrote these contents.
+    fn merge_new_file(project: &Project, mut record: Record, id: Uuid) -> Result<PathBuf> {
+        let (status, change) = record.pending(id)?;
+        let contents = change.contents.clone();
+        let path = record.proposal.path.clone();
+        Project::validate_new_skill(&path)?;
+        if let Some((directory, name)) = project.locate(&path)? {
+            directory.ensure_no_recovery(id)?;
+            if let Some(current) = directory.read(name)? {
+                if status == Status::Applying && current.contents == contents.as_bytes() {
+                    return record.finish_merge();
+                }
+                return Err(created_error(&path, id));
+            }
+        }
+        if status == Status::Pending {
+            record.set_status(Status::Applying)?;
+        }
+        project.create_target(&path, |directory, name| {
+            directory.create_tracked(name, contents.as_bytes(), id)
+        })?;
         record.finish_merge()
     }
 
@@ -682,6 +745,25 @@ impl Store {
         let directory = proposals.child(name, false)?.with_context(missing)?;
         Record::read(&directory)?.with_context(missing)
     }
+}
+
+impl Proposal {
+    /// Checks the contents proposed for a new skill. Edits of existing files are not checked.
+    fn check_new_file(&self, contents: &str) -> Result<()> {
+        if self.new_file {
+            check_new_skill(Project::validate_new_skill(&self.path)?, contents)?;
+        }
+        Ok(())
+    }
+}
+
+/// The error for a new-file proposal whose target was created after it was drafted.
+fn created_error(path: &Path, id: Uuid) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} was created after proposal {id} was drafted, so the proposal cannot create it. \
+         Proposal {id} is still pending. Run `ark reject {id}` to dismiss it.",
+        path.display()
+    )
 }
 
 impl Record {
@@ -951,6 +1033,7 @@ mod tests {
                 task,
                 path: PathBuf::from("AGENTS.md"),
                 base: "basis".to_owned(),
+                new_file: false,
                 state: State::Submitted {
                     status: Status::Applying,
                     processed_at: None,

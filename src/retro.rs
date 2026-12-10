@@ -33,6 +33,7 @@ pub fn instructions(project: &Project, task: Task) -> Result<Option<String>> {
     let ark = shell_quote(executable);
     let context = format!(
         "Stop unless you can estimate wasted repeats, tokens, or minutes from the task just finished. Prefer a check or command. Propose at most one edit to the existing root AGENTS.md or a matching .agents/skills/<name>/SKILL.md.
+Create a new .agents/skills/<name>/SKILL.md only if no existing file fits and you can cite where the same multi-step procedure repeated, in this task or in earlier ones. Name it with lowercase letters, digits, and hyphens, keep the drafted frontmatter name, and fill in a description of when to use it. Put the evidence in the reason.
 In {root}, use {ark} for both commands. Use a quoted project-relative path.
 draft --task {id} '<path>'
 Edit only the copy at the printed path.

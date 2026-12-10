@@ -206,10 +206,13 @@ pub struct EventHookStatus {
 
 #[derive(Debug, Clone)]
 pub enum AgentInstallStatus {
-    NotInstalled,
+    NotInstalled {
+        blocker: Option<String>,
+    },
     InvalidConfig(String),
     Installed {
         disabled_reason: Option<String>,
+        can_uninstall_cleanly: bool,
         events: Vec<EventHookStatus>,
     },
 }
@@ -241,7 +244,7 @@ fn inspect_status(
 ) -> AgentInstallStatus {
     let snapshot = match read_config(root, agent) {
         Ok(Some(snapshot)) => snapshot,
-        Ok(None) => return AgentInstallStatus::NotInstalled,
+        Ok(None) => return AgentInstallStatus::NotInstalled { blocker: None },
         Err(error) => return AgentInstallStatus::InvalidConfig(format!("{error:#}")),
     };
     let object = match parse_config(&snapshot.contents, full_path) {
@@ -250,13 +253,13 @@ fn inspect_status(
     };
     if agent == Agent::Agy {
         let Some(group) = object.get(AGY_GROUP) else {
-            return AgentInstallStatus::NotInstalled;
+            return AgentInstallStatus::NotInstalled { blocker: None };
         };
-        if !group.is_object() {
+        let Some(group_map) = group.as_object() else {
             return AgentInstallStatus::InvalidConfig(format!(
                 "the {AGY_GROUP} hook group must be an object"
             ));
-        }
+        };
         let disabled_reason = match group.get("enabled") {
             None | Some(Value::Bool(true)) => None,
             Some(Value::Bool(false)) => Some(format!(
@@ -266,13 +269,19 @@ fn inspect_status(
                 "the {AGY_GROUP} hook group has an invalid enabled flag"
             )),
         };
-        let events = expected
+        let events: Vec<EventHookStatus> = expected
             .iter()
             .map(|entry| {
                 let status = match agy_event_handler(group, entry) {
                     Ok(None) => HookSlotStatus::Missing,
                     Ok(Some(handler)) => classify_matched_handler(handler, entry, Agent::Agy),
-                    Err(error) => HookSlotStatus::Invalid(format!("{error:#}")),
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        let detail = message
+                            .split_once("; ")
+                            .map_or(message.as_str(), |(reason, _)| reason);
+                        HookSlotStatus::Invalid(detail.to_owned())
+                    }
                 };
                 EventHookStatus {
                     event: entry.event,
@@ -281,22 +290,25 @@ fn inspect_status(
                 }
             })
             .collect();
+        let has_ark_hook = events.iter().any(|event| {
+            matches!(
+                event.status,
+                HookSlotStatus::Current | HookSlotStatus::LauncherMismatch { .. }
+            )
+        });
+        let has_invalid = events
+            .iter()
+            .any(|event| matches!(event.status, HookSlotStatus::Invalid(_)));
+        let only_ark_keys = group_map
+            .keys()
+            .all(|key| key == "enabled" || expected.iter().any(|entry| entry.event == key));
         return AgentInstallStatus::Installed {
             disabled_reason,
+            can_uninstall_cleanly: has_ark_hook && !has_invalid && only_ark_keys,
             events,
         };
     }
 
-    let Some(hooks) = object.get("hooks") else {
-        return AgentInstallStatus::NotInstalled;
-    };
-    let found = match find_installed(hooks, expected, full_path, agent) {
-        Ok(found) => found,
-        Err(error) => return AgentInstallStatus::InvalidConfig(format!("{error:#}")),
-    };
-    if found.iter().all(Option::is_none) {
-        return AgentInstallStatus::NotInstalled;
-    }
     let disabled_reason = if agent == Agent::Claude {
         check_claude_disable_all_hooks(&object, full_path)
             .err()
@@ -304,6 +316,20 @@ fn inspect_status(
     } else {
         None
     };
+    let Some(hooks) = object.get("hooks") else {
+        return AgentInstallStatus::NotInstalled {
+            blocker: disabled_reason,
+        };
+    };
+    let found = match find_installed(hooks, expected, full_path, agent) {
+        Ok(found) => found,
+        Err(error) => return AgentInstallStatus::InvalidConfig(format!("{error:#}")),
+    };
+    if found.iter().all(Option::is_none) {
+        return AgentInstallStatus::NotInstalled {
+            blocker: disabled_reason,
+        };
+    }
     let events = expected
         .iter()
         .zip(found)
@@ -324,6 +350,7 @@ fn inspect_status(
         .collect();
     AgentInstallStatus::Installed {
         disabled_reason,
+        can_uninstall_cleanly: true,
         events,
     }
 }
@@ -732,7 +759,8 @@ fn prepare_agy(
 }
 
 /// Returns the existing ark handler for each expected event in the Antigravity group.
-/// The Stop handler is required; older installations have no turn start handler.
+/// Missing events (such as a removed Stop or turn-start handler) are returned as `None`
+/// so `init` can restore them while preserving other keys in the group.
 fn agy_handlers<'a>(group: &'a Value, expected: &[Expected]) -> Result<Vec<Option<&'a Value>>> {
     ensure!(
         group.is_object(),
@@ -743,10 +771,6 @@ fn agy_handlers<'a>(group: &'a Value, expected: &[Expected]) -> Result<Vec<Optio
             .get("enabled")
             .is_none_or(|v| v.as_bool() == Some(true)),
         "the {AGY_GROUP} hook group is disabled or has an invalid enabled flag"
-    );
-    ensure!(
-        group.get("Stop").is_some(),
-        "existing {AGY_GROUP} group has no Stop handlers"
     );
     expected
         .iter()
@@ -759,15 +783,22 @@ fn agy_event_handler<'a>(group: &'a Value, expected: &Expected) -> Result<Option
     let Some(entries) = group.get(event) else {
         return Ok(None);
     };
-    let entries = entries
-        .as_array()
-        .with_context(|| format!("existing {AGY_GROUP} group has no {event} handlers"))?;
+    let entries = entries.as_array().with_context(|| {
+        format!(
+            "existing {AGY_GROUP} group has invalid {event} handlers; move custom handlers to another group outside {AGY_GROUP} and run `ark init --agent agy`"
+        )
+    })?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
     let [entry] = entries.as_slice() else {
-        bail!("expected exactly one {event} handler in the existing {AGY_GROUP} group");
+        bail!(
+            "expected at most one {event} handler in the existing {AGY_GROUP} group; move custom handlers to another group outside {AGY_GROUP} and run `ark init --agent agy`"
+        );
     };
     ensure!(
         matches_except_launcher(entry, expected, Agent::Agy),
-        "unexpected {event} handler in existing {AGY_GROUP} group"
+        "unexpected {event} handler in existing {AGY_GROUP} group; move custom handlers to another group outside {AGY_GROUP} and run `ark init --agent agy`"
     );
     Ok(Some(entry))
 }

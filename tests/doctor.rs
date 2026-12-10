@@ -600,3 +600,291 @@ fn doctor_leaves_all_project_file_bytes_unchanged() {
     );
     assert_eq!(after, before, "every file path and byte content must match");
 }
+
+#[test]
+fn doctor_and_init_recover_when_only_one_hook_remains_for_all_agents() {
+    let bin = make_healthy_bin_dir();
+    let user_hook = json!({"type": "command", "command": "echo user"});
+
+    for (agent, config_path, start_event, init_cmd) in AGENT_SPECS {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = root.join("bin/ark");
+        let file = root.join(config_path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        if agent == "agy" {
+            fs::write(
+                &file,
+                json!({
+                    "company": {"Stop": [user_hook]},
+                    "ark-retrospective": {"PreToolUse": [user_hook]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        } else {
+            fs::write(
+                &file,
+                json!({
+                    "hooks": {
+                        "PreToolUse": [{"hooks": [user_hook]}],
+                        "Stop": [{"hooks": [user_hook]}]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        init_agent(root, agent, &launcher, bin.path());
+
+        // 1) Remove only Stop, leaving TurnStart + user hooks.
+        let mut parsed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        if agent == "agy" {
+            parsed["ark-retrospective"]
+                .as_object_mut()
+                .unwrap()
+                .remove("Stop");
+        } else {
+            parsed["hooks"]["Stop"] = json!([{"hooks": [user_hook]}]);
+        }
+        fs::write(&file, parsed.to_string()).unwrap();
+
+        let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{agent}:\n{stdout}");
+        assert!(stdout.contains(&format!("{start_event}: ok")), "{stdout}");
+        assert!(stdout.contains("Stop: missing"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("fix: run `{init_cmd}`")),
+            "{stdout}"
+        );
+
+        // Follow the suggested fix command -> doctor returns 0 and user hooks stay intact.
+        init_agent(root, agent, &launcher, bin.path());
+        let recovered = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        assert!(
+            recovered.status.success(),
+            "{agent}:\n{}",
+            String::from_utf8_lossy(&recovered.stdout)
+        );
+        let after_stop_recovery: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        if agent == "agy" {
+            assert_eq!(after_stop_recovery["company"]["Stop"], json!([user_hook]));
+            assert_eq!(
+                after_stop_recovery["ark-retrospective"]["PreToolUse"],
+                json!([user_hook])
+            );
+        } else {
+            assert_eq!(
+                after_stop_recovery["hooks"]["PreToolUse"],
+                json!([{"hooks": [user_hook]}])
+            );
+            assert_eq!(
+                after_stop_recovery["hooks"]["Stop"][0]["hooks"][0],
+                user_hook
+            );
+        }
+
+        // Re-running init is a no-op with identical bytes.
+        let bytes_before_reinit = fs::read(&file).unwrap();
+        init_agent(root, agent, &launcher, bin.path());
+        assert_eq!(fs::read(&file).unwrap(), bytes_before_reinit);
+
+        // 2) Remove only TurnStart (for agy, also verify empty array `[]` recovers).
+        let mut parsed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        if agent == "agy" {
+            parsed["ark-retrospective"]["PreInvocation"] = json!([]);
+        } else {
+            parsed["hooks"].as_object_mut().unwrap().remove(start_event);
+        }
+        fs::write(&file, parsed.to_string()).unwrap();
+
+        let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{agent}:\n{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "{start_event}: missing (0.1.x Stop-only installation)"
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("fix: run `{init_cmd}`")),
+            "{stdout}"
+        );
+
+        init_agent(root, agent, &launcher, bin.path());
+        let recovered = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        assert!(
+            recovered.status.success(),
+            "{agent}:\n{}",
+            String::from_utf8_lossy(&recovered.stdout)
+        );
+        let after_start_recovery: Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        if agent == "agy" {
+            assert_eq!(after_start_recovery["company"]["Stop"], json!([user_hook]));
+            assert_eq!(
+                after_start_recovery["ark-retrospective"]["PreToolUse"],
+                json!([user_hook])
+            );
+        } else {
+            assert_eq!(
+                after_start_recovery["hooks"]["PreToolUse"],
+                json!([{"hooks": [user_hook]}])
+            );
+            assert_eq!(
+                after_start_recovery["hooks"]["Stop"][0]["hooks"][0],
+                user_hook
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_and_init_guide_moving_custom_handlers_out_of_agy_group() {
+    let bin = make_healthy_bin_dir();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let launcher = root.join("bin/ark");
+    let config = root.join(".agents/hooks.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let original = json!({
+        "ark-retrospective": {
+            "Stop": [{"type": "command", "command": "echo user"}]
+        }
+    })
+    .to_string();
+    fs::write(&config, &original).unwrap();
+
+    let before = snapshot_tree(root);
+    let doctor = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+    let stdout = String::from_utf8(doctor.stdout).unwrap();
+    assert!(!doctor.status.success(), "{stdout}");
+    assert!(stdout.contains("Stop: invalid"), "{stdout}");
+    assert!(
+        stdout
+            .contains("move custom handlers out of the ark-retrospective group into another group"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("ark init --agent agy"), "{stdout}");
+    assert!(
+        !stdout.contains("ark uninstall --agent agy"),
+        "must not suggest uninstall when only a user handler exists:\n{stdout}"
+    );
+    assert_eq!(snapshot_tree(root), before);
+
+    // init fails with the same actionable guidance and does not modify the file.
+    let init_fail = run_ark(
+        root,
+        &["init", "--agent", "agy"],
+        &launcher,
+        bin.path(),
+        "y\n",
+    );
+    let stderr = String::from_utf8(init_fail.stderr).unwrap();
+    assert!(!init_fail.status.success());
+    assert!(
+        stderr.contains("move custom handlers to another group outside ark-retrospective"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("ark init --agent agy"), "{stderr}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+
+    // Following the guidance: move user handler to another group, then run init -> doctor 0.
+    fs::write(
+        &config,
+        json!({
+            "user-hooks": {
+                "Stop": [{"type": "command", "command": "echo user"}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    init_agent(root, "agy", &launcher, bin.path());
+    let fixed = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+    assert!(
+        fixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixed.stdout)
+    );
+    let parsed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        parsed["user-hooks"]["Stop"],
+        json!([{"type": "command", "command": "echo user"}])
+    );
+}
+
+#[test]
+fn doctor_flags_claude_disable_all_hooks_even_before_installation() {
+    let bin = make_healthy_bin_dir();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let launcher = root.join("bin/ark");
+    let config = root.join(".claude/settings.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, json!({"disableAllHooks": true}).to_string()).unwrap();
+
+    let before = snapshot_tree(root);
+    let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("claude (.claude/settings.json): problem (not installed)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("disableAllHooks is true"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "set \"disableAllHooks\": false (or remove it) in .claude/settings.json before running `ark init`"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("no agent hooks are installed"), "{stdout}");
+    assert_eq!(snapshot_tree(root), before);
+
+    // Following the prerequisite and running ark init makes doctor succeed.
+    fs::write(&config, json!({"disableAllHooks": false}).to_string()).unwrap();
+    init_agent(root, "claude", &launcher, bin.path());
+    let fixed = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+    assert!(
+        fixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixed.stdout)
+    );
+
+    // Even when Codex is installed, disableAllHooks: true in .claude/settings.json is still flagged.
+    let tmp2 = tempdir().unwrap();
+    let root2 = tmp2.path();
+    let launcher2 = root2.join("bin/ark");
+    init_agent(root2, "codex", &launcher2, bin.path());
+    fs::create_dir_all(root2.join(".claude")).unwrap();
+    fs::write(
+        root2.join(".claude/settings.json"),
+        json!({"disableAllHooks": true}).to_string(),
+    )
+    .unwrap();
+    let blocked = run_ark(root2, &["doctor"], &launcher2, bin.path(), "");
+    let blocked_out = String::from_utf8(blocked.stdout).unwrap();
+    assert!(!blocked.status.success(), "{blocked_out}");
+    assert!(
+        blocked_out.contains("disableAllHooks is true"),
+        "{blocked_out}"
+    );
+
+    fs::write(
+        root2.join(".claude/settings.json"),
+        json!({"disableAllHooks": false}).to_string(),
+    )
+    .unwrap();
+    let unblocked = run_ark(root2, &["doctor"], &launcher2, bin.path(), "");
+    assert!(
+        unblocked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unblocked.stdout)
+    );
+}

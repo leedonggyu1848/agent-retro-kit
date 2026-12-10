@@ -54,22 +54,36 @@ pub fn run(project: &Project) -> Result<ExitCode> {
 
     if inspections
         .iter()
-        .all(|item| matches!(item.status, AgentInstallStatus::NotInstalled))
+        .all(|item| matches!(item.status, AgentInstallStatus::NotInstalled { .. }))
     {
         problems += 1;
         writeln!(
             out,
             "  problem: no agent hooks are installed in this project"
         )?;
-        writeln!(
-            out,
-            "  fix: run `ark init`, `ark init --agent codex`, or `ark init --agent agy`"
-        )?;
+        let claude_blocked = inspections.iter().any(|item| {
+            item.agent == Agent::Claude
+                && matches!(
+                    item.status,
+                    AgentInstallStatus::NotInstalled { blocker: Some(_) }
+                )
+        });
+        if claude_blocked {
+            writeln!(
+                out,
+                "  fix: set \"disableAllHooks\": false (or remove it) in .claude/settings.json before running `ark init`, or run `ark init --agent codex` or `ark init --agent agy`"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "  fix: run `ark init`, `ark init --agent codex`, or `ark init --agent agy`"
+            )?;
+        }
     }
 
     let preferred_init = inspections
         .iter()
-        .find(|item| !matches!(item.status, AgentInstallStatus::NotInstalled))
+        .find(|item| !matches!(item.status, AgentInstallStatus::NotInstalled { .. }))
         .map_or_else(
             || Agent::Claude.init_command(),
             |item| item.agent.init_command(),
@@ -102,8 +116,20 @@ fn report_agent(
     let uninstall_cmd = inspection.agent.uninstall_command();
 
     match &inspection.status {
-        AgentInstallStatus::NotInstalled => {
+        AgentInstallStatus::NotInstalled { blocker: None } => {
             writeln!(out, "  {name} ({config}): not installed")?;
+            report_uninstalled_cli(out, name, version)?;
+        }
+        AgentInstallStatus::NotInstalled {
+            blocker: Some(reason),
+        } => {
+            *problems += 1;
+            writeln!(out, "  {name} ({config}): problem (not installed)")?;
+            writeln!(out, "    problem: {reason}")?;
+            writeln!(
+                out,
+                "    fix: set \"disableAllHooks\": false (or remove it) in {config} before running `{init_cmd}`"
+            )?;
             report_uninstalled_cli(out, name, version)?;
         }
         AgentInstallStatus::InvalidConfig(message) => {
@@ -115,6 +141,7 @@ fn report_agent(
         }
         AgentInstallStatus::Installed {
             disabled_reason,
+            can_uninstall_cleanly,
             events,
         } => {
             let hook_problems = usize::from(disabled_reason.is_some())
@@ -210,19 +237,31 @@ fn report_agent(
                         Agent::Agy if has_invalid => {
                             writeln!(
                                 out,
-                                "    fix: edit {config} to fix or remove the ark-retrospective group, then run `{init_cmd}`"
+                                "    fix: move custom handlers out of the ark-retrospective group into another group and set \"enabled\": true (or remove \"enabled\") in {config}, then run `{init_cmd}`"
                             )?;
                         }
-                        Agent::Agy if has_event_problem => {
+                        Agent::Agy if *can_uninstall_cleanly && has_event_problem => {
                             writeln!(
                                 out,
                                 "    fix: set \"enabled\": true (or remove \"enabled\") in {config} and run `{init_cmd}`, or run `{uninstall_cmd}` then `{init_cmd}`"
                             )?;
                         }
-                        Agent::Agy => {
+                        Agent::Agy if *can_uninstall_cleanly => {
                             writeln!(
                                 out,
                                 "    fix: set \"enabled\": true (or remove \"enabled\") in {config}, or run `{uninstall_cmd}` then `{init_cmd}`"
+                            )?;
+                        }
+                        Agent::Agy if has_event_problem => {
+                            writeln!(
+                                out,
+                                "    fix: set \"enabled\": true (or remove \"enabled\") in {config} and run `{init_cmd}`"
+                            )?;
+                        }
+                        Agent::Agy => {
+                            writeln!(
+                                out,
+                                "    fix: set \"enabled\": true (or remove \"enabled\") in {config}"
                             )?;
                         }
                         Agent::Claude => {
@@ -241,7 +280,7 @@ fn report_agent(
                 } else if has_invalid {
                     writeln!(
                         out,
-                        "    fix: fix {config} or run `{uninstall_cmd}` then `{init_cmd}`"
+                        "    fix: move custom handlers out of the ark-retrospective group into another group in {config}, then run `{init_cmd}`"
                     )?;
                 } else {
                     writeln!(out, "    fix: run `{init_cmd}`")?;

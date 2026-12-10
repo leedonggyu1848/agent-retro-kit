@@ -86,6 +86,12 @@ struct Change {
     title: String,
     reason: String,
     contents: String,
+    /// Unix seconds when a person last replaced `contents` with `ark edit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edited_at: Option<u64>,
+    /// The contents the agent submitted, kept once a person edits them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_contents: Option<String>,
 }
 
 struct Record {
@@ -109,6 +115,15 @@ pub struct ProposalDetail {
     pub path: PathBuf,
     pub reason: String,
     pub diff: String,
+    /// Whether a person replaced the submitted contents with `ark edit`.
+    pub edited: bool,
+}
+
+/// What `ark edit` read from a pending proposal before opening an editor.
+pub struct EditSnapshot {
+    pub contents: String,
+    pub path: PathBuf,
+    record: Vec<u8>,
 }
 
 /// A merged or rejected proposal.
@@ -317,6 +332,8 @@ impl Store {
                 title,
                 reason,
                 contents,
+                edited_at: None,
+                submitted_contents: None,
             },
         };
         record.save()?;
@@ -456,7 +473,45 @@ impl Store {
             path: proposal.path,
             reason: change.reason,
             diff,
+            edited: change.edited_at.is_some(),
         })
+    }
+
+    /// Reads the contents a pending proposal would write, for editing without the lock.
+    pub fn edit_snapshot(&self, id: Uuid) -> Result<EditSnapshot> {
+        let record = self.record(id)?;
+        let change = record.editable(id)?;
+        Project::validate_target(&record.proposal.path)
+            .with_context(|| format!("proposal {id} cannot be applied, so it cannot be edited"))?;
+        Ok(EditSnapshot {
+            contents: change.contents.clone(),
+            path: record.proposal.path.clone(),
+            record: record.original,
+        })
+    }
+
+    /// Replaces the contents of a pending proposal with a person's edit. Fails without
+    /// writing when the proposal changed after `snapshot` was taken.
+    pub fn save_edit(&self, id: Uuid, snapshot: &EditSnapshot, contents: String) -> Result<()> {
+        let mut record = self.record(id)?;
+        ensure!(
+            record.original == snapshot.record,
+            "proposal {id} changed while it was being edited"
+        );
+        record.editable(id)?;
+        ensure!(
+            contents != record.proposal.base,
+            "the edit matches {} as it was when the proposal was drafted. \
+             Reject proposal {id} instead.",
+            record.proposal.path.display()
+        );
+        let State::Submitted { change, .. } = &mut record.proposal.state else {
+            unreachable!("editable proposals are submitted");
+        };
+        let submitted = std::mem::replace(&mut change.contents, contents);
+        change.submitted_contents.get_or_insert(submitted);
+        change.edited_at = Some(unix_now());
+        record.save()
     }
 
     /// Applies a pending proposal and returns the path it was merged into.
@@ -606,6 +661,16 @@ impl Record {
         }
     }
 
+    /// Returns the change of a proposal that waits for review and is not being applied.
+    fn editable(&self, id: Uuid) -> Result<&Change> {
+        match self.pending(id)? {
+            (Status::Pending, change) => Ok(change),
+            _ => bail!(
+                "proposal {id} is being applied and cannot be edited. Run `ark merge {id}` or `ark reject {id}` to finish."
+            ),
+        }
+    }
+
     fn set_status(&mut self, next: Status) -> Result<()> {
         let State::Submitted {
             status,
@@ -722,6 +787,8 @@ mod tests {
                         title: "Title".to_owned(),
                         reason: "Reason".to_owned(),
                         contents: "proposal".to_owned(),
+                        edited_at: None,
+                        submitted_contents: None,
                     },
                 },
             },

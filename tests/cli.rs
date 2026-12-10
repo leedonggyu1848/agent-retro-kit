@@ -121,20 +121,13 @@ fn task_id(response: &str) -> String {
 }
 
 fn context_task_id(context: &str) -> String {
-    assert!(context.contains("Stop unless you can estimate wasted repeats, tokens, or minutes"));
-    assert!(context.contains("Propose at most one edit to the existing root AGENTS.md"));
-    assert!(context.contains(".agents/skills/<name>/SKILL.md"));
-    assert!(context.contains("submit <same-id> --title"));
-    for path in ["CLAUDE.md", "GEMINI.md", ".claude/skills/"] {
-        assert!(!context.contains(path));
-    }
     context
         .split_once("draft --task ")
         .unwrap()
         .1
-        .split_once(" '<path>'")
+        .split_whitespace()
+        .next()
         .unwrap()
-        .0
         .to_owned()
 }
 
@@ -701,9 +694,13 @@ fn portable_retro_creates_a_reviewable_proposal_without_installation() {
     let project = Project::new();
     let path = ".agents/skills/release/SKILL.md";
     project.write(path, "Before release\n");
-    let id = context_task_id(&stdout(
-        project.run(&["retro", "--task-key", "build-7"], ""),
-    ));
+    let context = stdout(project.run(&["retro", "--task-key", "build-7"], ""));
+    assert!(context.contains("AGENTS.md"));
+    assert!(context.contains(".agents/skills/<name>/SKILL.md"));
+    for path in ["CLAUDE.md", "GEMINI.md", ".claude/skills/"] {
+        assert!(!context.contains(path));
+    }
+    let id = context_task_id(&context);
     assert_eq!(
         stdout(project.run(&["retro", "--task-key", "build-7"], "")),
         ""

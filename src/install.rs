@@ -615,7 +615,11 @@ fn remove_agy(
             group.remove(entry.event);
         }
     }
-    if group.keys().all(|key| key == "enabled") && !removed.is_empty() {
+    if !removed.is_empty()
+        && group
+            .iter()
+            .all(|(key, value)| key == "enabled" || value.as_array().is_some_and(Vec::is_empty))
+    {
         settings.remove(AGY_GROUP);
     }
 }

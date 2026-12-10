@@ -56,7 +56,7 @@ ark doctor
 
 문제가 없으면 종료 코드 `0`으로 끝나며 `No problems found.`(경고가 있으면 `No problems found (<N> warning(s)).`)가 출력됩니다. 문제가 하나라도 있으면 해결 명령을 안내하고 0이 아닌 코드로 종료합니다.
 
-- 에이전트별 설정(`.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json`)에서 턴 시작 hook(`UserPromptSubmit` / `PreInvocation`)과 Stop hook 등록 여부, Stop hook만 있는 0.1.x 형식, 등록된 `ark` 경로와 현재 실행 파일 일치 여부, `ark-retrospective` 그룹 비활성(`enabled: false`), Claude의 `disableAllHooks: true`(설치 전 포함), JSON 손상을 확인합니다. 설치하지 않은 에이전트는 `not installed`로 표시되며, 세 에이전트가 모두 미설치일 때만 문제로 봅니다.
+- 에이전트별 설정(`.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json`)에서 턴 시작 hook(`UserPromptSubmit` / `PreInvocation`)과 Stop hook 등록 여부, Stop hook만 있는 0.1.x 형식, 등록된 `ark` 경로와 현재 실행 파일 일치 여부, `ark-retrospective` 그룹 비활성(`enabled: false`), Claude의 `disableAllHooks: true`(설치된 경우 문제로 표시하고, 미설치 시 Claude 설치 안내에 선행 조건으로 표시), JSON 손상을 확인합니다. 설치하지 않은 에이전트는 `not installed`로 표시되며, 세 에이전트가 모두 미설치일 때만 문제로 봅니다.
 - 확인 가능한 경우 각 에이전트 CLI 버전(`claude --version`, `codex --version`, `agy --version`)을 2초 시간 제한 안에 조회합니다. 설치된 에이전트의 CLI가 없거나 실행이 실패·시간 초과하면 경고로만 표시하고 점검을 계속합니다. 설치하지 않은 에이전트의 CLI 누락·실패는 `cli: not found` 또는 `cli: unavailable (...)`로 표시되며 경고 합계에는 들지 않습니다. Claude Code hook이 설치된 프로젝트에서 버전이 2.1.196 미만이면 문제로 표시합니다.
 - `.ark/config.json`의 기준 시간과 손상 여부, `.ark/proposals/`에 `applying` 상태로 남은 제안과 복구 파일 존재 여부를 확인합니다.
 

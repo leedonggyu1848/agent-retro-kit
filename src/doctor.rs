@@ -123,13 +123,8 @@ fn report_agent(
         AgentInstallStatus::NotInstalled {
             blocker: Some(reason),
         } => {
-            *problems += 1;
-            writeln!(out, "  {name} ({config}): problem (not installed)")?;
-            writeln!(out, "    problem: {reason}")?;
-            writeln!(
-                out,
-                "    fix: set \"disableAllHooks\": false (or remove it) in {config} before running `{init_cmd}`"
-            )?;
+            writeln!(out, "  {name} ({config}): not installed")?;
+            writeln!(out, "    note: {reason}")?;
             report_uninstalled_cli(out, name, version)?;
         }
         AgentInstallStatus::InvalidConfig(message) => {

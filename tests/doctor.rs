@@ -819,72 +819,161 @@ fn doctor_and_init_guide_moving_custom_handlers_out_of_agy_group() {
 }
 
 #[test]
-fn doctor_flags_claude_disable_all_hooks_even_before_installation() {
+fn doctor_handles_claude_disable_all_hooks_before_installation() {
     let bin = make_healthy_bin_dir();
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let launcher = root.join("bin/ark");
-    let config = root.join(".claude/settings.json");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, json!({"disableAllHooks": true}).to_string()).unwrap();
 
-    let before = snapshot_tree(root);
-    let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    // Path 1: No agent installed, disableAllHooks: true -> prerequisite shown for Claude init;
+    // disabling it and running `ark init` yields doctor exit 0.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = root.join("bin/ark");
+        let config = root.join(".claude/settings.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, json!({"disableAllHooks": true}).to_string()).unwrap();
 
-    assert!(!output.status.success(), "{stdout}");
-    assert!(
-        stdout.contains("claude (.claude/settings.json): problem (not installed)"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("disableAllHooks is true"), "{stdout}");
-    assert!(
-        stdout.contains(
-            "set \"disableAllHooks\": false (or remove it) in .claude/settings.json before running `ark init`"
-        ),
-        "{stdout}"
-    );
-    assert!(stdout.contains("no agent hooks are installed"), "{stdout}");
-    assert_eq!(snapshot_tree(root), before);
+        let before = snapshot_tree(root);
+        let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
 
-    // Following the prerequisite and running ark init makes doctor succeed.
-    fs::write(&config, json!({"disableAllHooks": false}).to_string()).unwrap();
-    init_agent(root, "claude", &launcher, bin.path());
-    let fixed = run_ark(root, &["doctor"], &launcher, bin.path(), "");
-    assert!(
-        fixed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&fixed.stdout)
-    );
+        assert!(!output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("claude (.claude/settings.json): not installed"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("disableAllHooks is true"), "{stdout}");
+        assert!(
+            stdout.contains(
+                "set \"disableAllHooks\": false (or remove it) in .claude/settings.json before running `ark init`, or run `ark init --agent codex` or `ark init --agent agy`"
+            ),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Found 1 problem."), "{stdout}");
+        assert_eq!(snapshot_tree(root), before);
 
-    // Even when Codex is installed, disableAllHooks: true in .claude/settings.json is still flagged.
-    let tmp2 = tempdir().unwrap();
-    let root2 = tmp2.path();
-    let launcher2 = root2.join("bin/ark");
-    init_agent(root2, "codex", &launcher2, bin.path());
-    fs::create_dir_all(root2.join(".claude")).unwrap();
-    fs::write(
-        root2.join(".claude/settings.json"),
-        json!({"disableAllHooks": true}).to_string(),
-    )
-    .unwrap();
-    let blocked = run_ark(root2, &["doctor"], &launcher2, bin.path(), "");
-    let blocked_out = String::from_utf8(blocked.stdout).unwrap();
-    assert!(!blocked.status.success(), "{blocked_out}");
-    assert!(
-        blocked_out.contains("disableAllHooks is true"),
-        "{blocked_out}"
-    );
+        fs::write(&config, json!({"disableAllHooks": false}).to_string()).unwrap();
+        init_agent(root, "claude", &launcher, bin.path());
+        let fixed = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        assert!(
+            fixed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fixed.stdout)
+        );
+    }
 
-    fs::write(
-        root2.join(".claude/settings.json"),
-        json!({"disableAllHooks": false}).to_string(),
-    )
-    .unwrap();
-    let unblocked = run_ark(root2, &["doctor"], &launcher2, bin.path(), "");
-    assert!(
-        unblocked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&unblocked.stdout)
-    );
+    // Path 2: No agent installed, disableAllHooks: true -> following the Codex alternative
+    // directly makes the next `ark doctor` succeed (exit 0) without touching Claude settings.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = root.join("bin/ark");
+        let config = root.join(".claude/settings.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, json!({"disableAllHooks": true}).to_string()).unwrap();
+
+        let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("or run `ark init --agent codex`"),
+            "{stdout}"
+        );
+
+        init_agent(root, "codex", &launcher, bin.path());
+        let fixed = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let fixed_out = String::from_utf8(fixed.stdout).unwrap();
+        assert!(fixed.status.success(), "{fixed_out}");
+        assert!(fixed_out.contains("No problems found."), "{fixed_out}");
+    }
+}
+
+#[test]
+fn disabled_agy_group_with_empty_hook_array_recovers_via_uninstall_then_init() {
+    let bin = make_healthy_bin_dir();
+    let user_hook = json!({"type": "command", "command": "echo user"});
+
+    // 1) Disabled ark-retrospective with PreInvocation + empty Stop: [] -> uninstall removes
+    // the group cleanly, init succeeds, and next doctor returns 0.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = root.join("bin/ark");
+        init_agent(root, "agy", &launcher, bin.path());
+        let config = root.join(".agents/hooks.json");
+        let mut parsed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        parsed["ark-retrospective"]["enabled"] = json!(false);
+        parsed["ark-retrospective"]["Stop"] = json!([]);
+        fs::write(&config, parsed.to_string()).unwrap();
+
+        let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("or run `ark uninstall --agent agy` then `ark init --agent agy`"),
+            "{stdout}"
+        );
+
+        let uninstall = run_ark(
+            root,
+            &["uninstall", "--agent", "agy"],
+            &launcher,
+            bin.path(),
+            "y\n",
+        );
+        assert!(
+            uninstall.status.success(),
+            "{}",
+            String::from_utf8_lossy(&uninstall.stderr)
+        );
+        assert!(!config.exists(), "empty settings file should be removed");
+
+        init_agent(root, "agy", &launcher, bin.path());
+        let fixed = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        assert!(
+            fixed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fixed.stdout)
+        );
+    }
+
+    // 2) Disabled ark-retrospective with a user hook in another event + empty Stop: [] ->
+    // uninstall keeps the group and preserves the user hook.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = root.join("bin/ark");
+        init_agent(root, "agy", &launcher, bin.path());
+        let config = root.join(".agents/hooks.json");
+        let mut parsed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        parsed["ark-retrospective"]["enabled"] = json!(false);
+        parsed["ark-retrospective"]["Stop"] = json!([]);
+        parsed["ark-retrospective"]["PreToolUse"] = json!([user_hook]);
+        fs::write(&config, parsed.to_string()).unwrap();
+
+        let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!output.status.success(), "{stdout}");
+        assert!(
+            !stdout.contains("ark uninstall --agent agy"),
+            "must not suggest uninstall when user hooks live in ark-retrospective:\n{stdout}"
+        );
+
+        let uninstall = run_ark(
+            root,
+            &["uninstall", "--agent", "agy"],
+            &launcher,
+            bin.path(),
+            "y\n",
+        );
+        assert!(
+            uninstall.status.success(),
+            "{}",
+            String::from_utf8_lossy(&uninstall.stderr)
+        );
+        let remaining: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(
+            remaining["ark-retrospective"]["PreToolUse"],
+            json!([user_hook])
+        );
+    }
 }

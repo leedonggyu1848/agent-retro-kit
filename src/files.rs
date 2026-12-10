@@ -122,6 +122,17 @@ impl Directory {
         Ok(Some(Snapshot { contents, metadata }))
     }
 
+    pub fn verify_snapshot(&self, name: &str, snapshot: &Snapshot) -> Result<()> {
+        ensure!(
+            self.read(name)?.is_some_and(|current| {
+                current.is_staged_file(&snapshot.metadata, &snapshot.contents)
+            }),
+            "{} changed or was deleted",
+            self.path.join(name).display()
+        );
+        Ok(())
+    }
+
     pub fn replace(
         &self,
         name: impl AsRef<OsStr>,
@@ -148,6 +159,58 @@ impl Directory {
             |_| {},
         )
         .with_context(|| format!("update {}", self.path.join(name).display()))
+    }
+
+    pub fn remove_then(
+        &self,
+        name: &str,
+        expected: &[u8],
+        after_remove: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let path = self.path.join(name);
+        let backup = replacement_name(Uuid::new_v4());
+        let result = (|| {
+            ensure!(
+                self.read(name)?
+                    .is_some_and(|file| file.contents == expected),
+                "the file changed or was deleted"
+            );
+            renameat_with(&self.fd, name, &self.fd, &backup, RenameFlags::NOREPLACE)?;
+            let removal = (|| {
+                ensure!(
+                    self.read(&backup)?
+                        .is_some_and(|file| file.contents == expected),
+                    "the file changed while the update was in progress"
+                );
+                rustix::fs::fsync(&self.fd)?;
+                after_remove()
+            })();
+            if let Err(error) = removal {
+                renameat_with(&self.fd, &backup, &self.fd, name, RenameFlags::NOREPLACE)
+                    .with_context(|| {
+                        format!(
+                            "{error:#}; inspect the recovery file at {}",
+                            self.path.join(&backup).display()
+                        )
+                    })?;
+                rustix::fs::fsync(&self.fd)?;
+                return Err(error);
+            }
+            self.clean_committed_backup(&backup);
+            Ok(())
+        })();
+        result.with_context(|| format!("remove {}", path.display()))
+    }
+
+    fn clean_committed_backup(&self, backup: &str) {
+        if let Err(error) = rustix::fs::unlinkat(&self.fd, backup, AtFlags::empty())
+            .and_then(|()| rustix::fs::fsync(&self.fd))
+        {
+            eprintln!(
+                "ark: clean up {}: {error}",
+                self.path.join(backup).display()
+            );
+        }
     }
 
     pub fn replace_tracked(
@@ -281,13 +344,10 @@ impl Directory {
                             == current.metadata.permissions().mode()
                 })
             }) {
-                rustix::fs::fsync(&self.fd).with_context(|| {
-                    format!(
-                        "could not sync the update; the previous file remains at {}",
-                        recovery_path.display()
-                    )
-                })?;
-                match after_publish() {
+                match rustix::fs::fsync(&self.fd)
+                    .map_err(Into::into)
+                    .and_then(|()| after_publish())
+                {
                     Ok(()) => {
                         remove_temporary = true;
                         return Ok(());
@@ -315,16 +375,7 @@ impl Directory {
         })();
 
         if remove_temporary {
-            let cleanup = rustix::fs::unlinkat(&self.fd, temporary, AtFlags::empty())
-                .and_then(|()| rustix::fs::fsync(&self.fd));
-            if result.is_ok() {
-                cleanup.with_context(|| {
-                    format!(
-                        "complete replacement at {}",
-                        self.path.join(temporary).display()
-                    )
-                })?;
-            }
+            self.clean_committed_backup(temporary);
         }
         result
     }
@@ -372,6 +423,14 @@ impl Directory {
         );
         lock.lock()
             .with_context(|| format!("lock {}", path.display()))?;
+        Ok(lock)
+    }
+
+    pub fn lock_directory(&self) -> Result<File> {
+        // Open a separate description so dropping this guard releases the lock.
+        let lock = File::from(openat(&self.fd, ".", directory_flags(), Mode::empty())?);
+        lock.lock()
+            .with_context(|| format!("lock {}", self.path.display()))?;
         Ok(lock)
     }
 
@@ -547,5 +606,22 @@ mod tests {
                 original.map(<[u8]>::to_vec),
             );
         }
+    }
+
+    #[test]
+    fn a_failed_follow_up_restores_a_removed_file() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        editor_save(root, b"original");
+        let directory = Directory::open(root).unwrap();
+        let error = directory
+            .remove_then("target", b"original", || {
+                assert!(!root.join("target").exists());
+                Err(anyhow!("follow-up failed"))
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("follow-up failed"));
+        assert_eq!(fs::read(root.join("target")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 }

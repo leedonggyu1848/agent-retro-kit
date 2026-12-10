@@ -36,6 +36,11 @@ enum Command {
         #[arg(long, value_name = "N")]
         min_minutes: Option<u64>,
     },
+    #[command(about = "Remove ark hooks from this project")]
+    Uninstall {
+        #[arg(long, value_enum, default_value = "claude")]
+        agent: Agent,
+    },
     #[command(about = "Print retrospective instructions for the current task")]
     Retro {
         /// An optional project-wide task key to suppress repeated delivery
@@ -94,6 +99,7 @@ fn run(command: Command) -> Result<()> {
     };
     match command {
         Command::Init { agent, min_minutes } => install::install(&project, agent, min_minutes),
+        Command::Uninstall { agent } => install::uninstall(&project, agent),
         Command::Retro { task_key } => retro::print(&project, task_key),
         Command::List => Store::list(&project),
         Command::Show { id } => proposal_store(id)?.show(id),

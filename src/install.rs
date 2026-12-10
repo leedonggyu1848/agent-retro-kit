@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::files::{Directory, Snapshot};
 use crate::project::Project;
+use crate::proposals::STATE_DIRECTORY;
 use crate::turn;
 
 const AGY_GROUP: &str = "ark-retrospective";
@@ -99,6 +101,33 @@ struct Expected {
     handler: Value,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+struct CreatedContainers {
+    file: bool,
+    hooks: bool,
+    events: Vec<String>,
+}
+
+fn ownership_name(agent: Agent) -> String {
+    format!("{}-hook-installation.json", agent.name())
+}
+
+fn read_ownership(
+    state: Option<&Directory>,
+    name: &str,
+) -> Result<(Option<Snapshot>, CreatedContainers)> {
+    let snapshot = match state {
+        Some(state) => state.read(name)?,
+        None => None,
+    };
+    let created = match &snapshot {
+        Some(file) => serde_json::from_slice(&file.contents)
+            .with_context(|| format!("parse {STATE_DIRECTORY}/{name}"))?,
+        None => CreatedContainers::default(),
+    };
+    Ok((snapshot, created))
+}
+
 fn read_config(root: &Directory, agent: Agent) -> Result<Option<Snapshot>> {
     let (dir_name, filename) = agent.config();
     let Some(directory) = root.child(dir_name, false)? else {
@@ -177,6 +206,18 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
         None => Map::new(),
     };
     let expected = expected_handlers(agent)?;
+    let existing_hooks = settings.get("hooks");
+    let created_hooks = agent != Agent::Agy && existing_hooks.is_none();
+    let created_events = expected
+        .iter()
+        .filter_map(|expected| {
+            (agent != Agent::Agy
+                && existing_hooks
+                    .and_then(|hooks| hooks.get(expected.event))
+                    .is_none())
+            .then_some(expected.event.to_owned())
+        })
+        .collect::<Vec<_>>();
     let previous = match agent {
         Agent::Agy => prepare_agy(&mut settings, &expected)?,
         Agent::Claude | Agent::Codex => {
@@ -190,6 +231,7 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
         .filter(|(expected, previous)| previous.as_ref() != Some(&expected.handler))
         .collect::<Vec<_>>();
     if changes.is_empty() {
+        let _lock = project.root.lock_directory()?;
         let threshold = turn::prepare_min_minutes(project, min_minutes)?;
         threshold.save()?;
         report_installation(agent, &settings_path, threshold.minutes());
@@ -211,11 +253,7 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
             println!("{}", serde_json::to_string_pretty(&expected.handler)?);
         }
     }
-    print!("Save the hooks? [y/N] ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+    if !approved("Save the hooks?")? {
         if previous.iter().any(Option::is_some) {
             println!("Kept the existing hooks.");
         } else {
@@ -225,11 +263,196 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
     }
 
     let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
+    let _lock = project.root.lock_directory()?;
     let threshold = turn::prepare_min_minutes(project, min_minutes)?;
+    let state = project.root.create_child(STATE_DIRECTORY)?;
+    let name = ownership_name(agent);
+    let (ownership, mut created) = read_ownership(Some(&state), &name)?;
+    if previous.iter().all(Option::is_none) {
+        created = CreatedContainers::default();
+    }
+    created.file |= original.is_none();
+    created.hooks |= created_hooks;
+    for event in created_events {
+        if !created.events.contains(&event) {
+            created.events.push(event);
+        }
+    }
+    let ownership_contents = serde_json::to_vec(&created)?;
     let directory = project.root.create_child(dir_name)?;
-    directory.replace_then(filename, original, contents.as_bytes(), || threshold.save())?;
+    directory.replace_then(filename, original, contents.as_bytes(), || {
+        let old = ownership.as_ref().map(|file| file.contents.as_slice());
+        if old == Some(&ownership_contents) {
+            return threshold.save();
+        }
+        state.replace_then(&name, old, &ownership_contents, || threshold.save())
+    })?;
     report_installation(agent, &settings_path, threshold.minutes());
     Ok(())
+}
+
+fn approved(prompt: &str) -> Result<bool> {
+    print!("{prompt} [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Removes the installed ark handlers after displaying them for approval.
+pub fn uninstall(project: &Project, agent: Agent) -> Result<()> {
+    let (dir_name, filename) = agent.config();
+    let path = project.root.path().join(dir_name).join(filename);
+    let report_absent = || println!("No ark hooks are installed in {}.", path.display());
+    let Some(snapshot) = read_config(&project.root, agent)? else {
+        report_absent();
+        return Ok(());
+    };
+    let mut settings = parse_config(&snapshot.contents, &path)?;
+    let expected = expected_handlers(agent)?;
+    let mut removed = Vec::new();
+    if agent == Agent::Agy {
+        remove_agy(&mut settings, &expected, &mut removed);
+    } else if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
+        remove_grouped(hooks, &expected, agent, &mut removed);
+    }
+    if removed.is_empty() {
+        report_absent();
+        return Ok(());
+    }
+
+    let state = project.root.child(STATE_DIRECTORY, false)?;
+    let name = ownership_name(agent);
+    let (ownership, created) = read_ownership(state.as_ref(), &name)?;
+    if agent != Agent::Agy
+        && let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut)
+    {
+        for event in &created.events {
+            if hooks
+                .get(event)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                hooks.remove(event);
+            }
+        }
+        if created.hooks && hooks.is_empty() {
+            settings.remove("hooks");
+        }
+    }
+    for (event, handler) in removed {
+        println!("Remove this {event} hook from {}?", path.display());
+        println!("{}", serde_json::to_string_pretty(&handler)?);
+    }
+    let delete_file = created.file && settings.is_empty();
+    if delete_file {
+        println!("Remove the empty settings file at {}?", path.display());
+    }
+    if !approved("Remove the hooks?")? {
+        println!("Kept the existing hooks.");
+        return Ok(());
+    }
+
+    let _lock = project.root.lock_directory()?;
+    let directory = project
+        .root
+        .child(dir_name, false)?
+        .context("the hook directory was deleted")?;
+    directory.verify_snapshot(filename, &snapshot)?;
+    let clear_ownership = || {
+        if let (Some(state), Some(ownership)) = (&state, &ownership) {
+            state.remove_then(&name, &ownership.contents, || Ok(()))?;
+        }
+        Ok(())
+    };
+    if delete_file {
+        directory.remove_then(filename, &snapshot.contents, clear_ownership)?;
+    } else {
+        let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
+        directory.replace_then(
+            filename,
+            Some(&snapshot.contents),
+            contents.as_bytes(),
+            clear_ownership,
+        )?;
+    }
+    println!(
+        "Removed ark hooks from {}. The .ark/ directory is kept.",
+        path.display()
+    );
+    Ok(())
+}
+
+fn remove_agy(
+    settings: &mut Map<String, Value>,
+    expected: &[Expected],
+    removed: &mut Vec<(&'static str, Value)>,
+) {
+    let Some(group) = settings.get_mut(AGY_GROUP).and_then(Value::as_object_mut) else {
+        return;
+    };
+    for entry in expected {
+        if let Some(handlers) = group.get_mut(entry.event).and_then(Value::as_array_mut)
+            && remove_handlers(handlers, entry, Agent::Agy, removed)
+            && handlers.is_empty()
+        {
+            group.remove(entry.event);
+        }
+    }
+    if group.is_empty() && !removed.is_empty() {
+        settings.remove(AGY_GROUP);
+    }
+}
+
+fn remove_grouped(
+    hooks: &mut Map<String, Value>,
+    expected: &[Expected],
+    agent: Agent,
+    removed: &mut Vec<(&'static str, Value)>,
+) {
+    for entry in expected {
+        let Some(groups) = hooks.get_mut(entry.event).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        groups.retain_mut(|group| {
+            let Some(group) = group.as_object_mut() else {
+                return true;
+            };
+            if !matches_all(group.get("matcher")) {
+                return true;
+            }
+            let has_only_hooks = group.len() == 1;
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let changed = remove_handlers(handlers, entry, agent, removed);
+            !changed || !handlers.is_empty() || !has_only_hooks
+        });
+    }
+}
+
+fn remove_handlers(
+    handlers: &mut Vec<Value>,
+    expected: &Expected,
+    agent: Agent,
+    removed: &mut Vec<(&'static str, Value)>,
+) -> bool {
+    let before = handlers.len();
+    handlers.retain(|handler| {
+        if matches_except_launcher(handler, expected, agent) {
+            removed.push((expected.event, handler.clone()));
+            return false;
+        }
+        true
+    });
+    handlers.len() != before
+}
+
+fn matches_all(matcher: Option<&Value>) -> bool {
+    matcher.is_none_or(|value| matches!(value.as_str(), Some("" | "*")))
 }
 
 fn report_installation(agent: Agent, path: &Path, minutes: u64) {
@@ -398,13 +621,11 @@ fn find_installed(
                     continue;
                 }
 
-                let matches_all =
-                    matcher.is_none_or(|value| matches!(value.as_str(), Some("" | "*")));
                 let slot = expected.iter().position(|expected| {
                     expected.event == event && matches_except_launcher(entry, expected, agent)
                 });
                 match slot {
-                    Some(slot) if matches_all && found[slot].is_none() => {
+                    Some(slot) if matches_all(matcher) && found[slot].is_none() => {
                         found[slot] = Some((group_index, handler_index));
                     }
                     _ => {

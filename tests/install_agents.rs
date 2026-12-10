@@ -7,8 +7,12 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 fn init(root: &Path, agent: &str, launcher: &Path, answer: &str) -> Output {
+    run(root, &["init", "--agent", agent], launcher, answer)
+}
+
+fn run(root: &Path, args: &[&str], launcher: &Path, answer: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
-        .args(["init", "--agent", agent])
+        .args(args)
         .current_dir(root)
         .env("ARK_LAUNCHER", launcher)
         .stdin(Stdio::piped())
@@ -25,6 +29,189 @@ fn init(root: &Path, agent: &str, launcher: &Path, answer: &str) -> Output {
             .unwrap();
     }
     child.wait_with_output().unwrap()
+}
+
+const AGENT_CONFIGS: [(&str, &str); 3] = [
+    ("claude", ".claude/settings.json"),
+    ("codex", ".codex/hooks.json"),
+    ("agy", ".agents/hooks.json"),
+];
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn uninstall_restores_the_original_settings_and_preserves_ark_state() {
+    let custom = json!({"type":"command", "command":"echo custom"});
+    for (agent, config_name) in AGENT_CONFIGS {
+        let user_hooks = if agent == "agy" {
+            json!({"user-group":{"Stop":[custom],"PreInvocation":[]}, "setting":true})
+        } else {
+            json!({"hooks":{"Stop":[{"hooks":[custom]}],"UserPromptSubmit":[]}, "setting":true})
+        };
+        for original in [
+            None,
+            Some(json!({})),
+            Some(json!({"hooks":{}})),
+            Some(user_hooks),
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let config = root.join(config_name);
+            if let Some(original) = &original {
+                fs::create_dir_all(config.parent().unwrap()).unwrap();
+                fs::write(&config, original.to_string()).unwrap();
+            }
+            let first = root.join("old launcher's executable");
+            let second = root.join("new executable");
+            assert_success(&init(root, agent, &first, "y\n"));
+            let state = root.join(".ark");
+            let threshold = fs::read(state.join("config.json")).unwrap();
+            fs::create_dir_all(state.join("proposals")).unwrap();
+            fs::write(state.join("proposals/record"), "pending").unwrap();
+
+            let args: &[&str] = if agent == "claude" {
+                &["uninstall"]
+            } else {
+                &["uninstall", "--agent", agent]
+            };
+            let installed = fs::read(&config).unwrap();
+            let declined = run(root, args, &second, "n\n");
+            assert_success(&declined);
+            let preview = String::from_utf8(declined.stdout).unwrap();
+            assert!(preview.contains("Stop hook") && preview.contains("Kept the existing hooks"));
+            let start_event = if agent == "agy" {
+                "PreInvocation"
+            } else {
+                "UserPromptSubmit"
+            };
+            assert!(preview.contains(start_event));
+            assert_eq!(fs::read(&config).unwrap(), installed);
+
+            let removed = run(root, args, &second, "yes\n");
+            assert_success(&removed);
+            assert!(String::from_utf8(removed.stdout).unwrap().contains(".ark/"));
+            match original {
+                Some(original) => assert_eq!(
+                    serde_json::from_slice::<Value>(&fs::read(&config).unwrap()).unwrap(),
+                    original,
+                    "{agent}"
+                ),
+                None => assert!(!config.exists(), "{agent}"),
+            }
+            assert_eq!(fs::read(state.join("config.json")).unwrap(), threshold);
+            assert_eq!(
+                fs::read_to_string(state.join("proposals/record")).unwrap(),
+                "pending"
+            );
+            let before = fs::read(&config).ok();
+            let absent = run(root, args, &second, "");
+            assert_success(&absent);
+            assert!(
+                String::from_utf8(absent.stdout)
+                    .unwrap()
+                    .contains("No ark hooks")
+            );
+            assert_eq!(fs::read(&config).ok(), before);
+        }
+    }
+}
+
+#[test]
+fn uninstall_removes_legacy_stop_hooks_from_shared_groups() {
+    let launcher = Path::new("/new/ark");
+    let user_hook = json!({"type":"command","command":"echo user"});
+    for (agent, config_name) in AGENT_CONFIGS {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let config = root.join(config_name);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let stop = match agent {
+            "claude" => json!({"type":"command","command":"/old/launcher","args":["hook"],
+                "statusMessage":"ark retrospective"}),
+            "codex" => json!({"type":"command","command":"'/old/launcher' hook --agent codex",
+                "statusMessage":"ark retrospective"}),
+            _ => json!({"type":"command","command":"'/old/launcher' hook --agent agy"}),
+        };
+        let (installed, expected) = if agent == "agy" {
+            (
+                json!({"ark-retrospective":{"enabled":false,"Stop":[stop,user_hook]}}),
+                json!({"ark-retrospective":{"enabled":false,"Stop":[user_hook]}}),
+            )
+        } else {
+            (
+                json!({"hooks":{"Stop":[{"matcher":"*","hooks":[stop,user_hook]}],"Other":[]}}),
+                json!({"hooks":{"Stop":[{"matcher":"*","hooks":[user_hook]}],"Other":[]}}),
+            )
+        };
+        fs::write(&config, installed.to_string()).unwrap();
+        assert_success(&run(
+            root,
+            &["uninstall", "--agent", agent],
+            launcher,
+            "y\n",
+        ));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
+            expected
+        );
+        assert!(!root.join(".ark").exists());
+    }
+}
+
+#[test]
+fn uninstall_keeps_settings_added_after_installing_into_a_new_file() {
+    for (agent, config_name) in AGENT_CONFIGS {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let launcher = root.join("ark");
+        let config = root.join(config_name);
+        assert_success(&init(root, agent, &launcher, "y\n"));
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["customSetting"] = json!({"enabled":true});
+        fs::write(&config, settings.to_string()).unwrap();
+        assert_success(&run(
+            root,
+            &["uninstall", "--agent", agent],
+            &launcher,
+            "y\n",
+        ));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&config).unwrap()).unwrap(),
+            json!({"customSetting":{"enabled":true}})
+        );
+    }
+}
+
+#[test]
+fn uninstall_without_ark_hooks_never_rewrites_user_configuration() {
+    for (agent, config_name) in AGENT_CONFIGS {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let config = root.join(config_name);
+        let args = ["uninstall", "--agent", agent];
+        let launcher = root.join("ark");
+        assert_success(&run(root, &args, &launcher, ""));
+        assert!(!config.parent().unwrap().exists());
+
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let original = "{ \"otherSetting\" : true }\n";
+        fs::write(&config, original).unwrap();
+        let result = run(root, &args, &launcher, "");
+        assert_success(&result);
+        assert!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("No ark hooks")
+        );
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
+        assert!(!root.join(".ark").exists());
+    }
 }
 
 #[test]

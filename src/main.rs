@@ -1,3 +1,4 @@
+mod doctor;
 mod files;
 mod hook;
 mod install;
@@ -41,6 +42,8 @@ enum Command {
         #[arg(long, value_enum, default_value = "claude")]
         agent: Agent,
     },
+    #[command(about = "Check ark installation and project state")]
+    Doctor,
     #[command(about = "Print retrospective instructions for the current task")]
     Retro {
         /// An optional project-wide task key to suppress repeated delivery
@@ -80,7 +83,7 @@ enum Command {
 
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("ark: {error:#}");
             ExitCode::FAILURE
@@ -88,9 +91,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<()> {
+fn run(command: Command) -> Result<ExitCode> {
     if let Command::Hook { agent, event } = command {
-        return hook::run(agent, event);
+        hook::run(agent, event)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let project = Project::current()?;
     let proposal_store = |id| {
@@ -98,15 +102,17 @@ fn run(command: Command) -> Result<()> {
             .with_context(|| format!("no retrospective state for {id} in this project"))
     };
     match command {
-        Command::Init { agent, min_minutes } => install::install(&project, agent, min_minutes),
-        Command::Uninstall { agent } => install::uninstall(&project, agent),
-        Command::Retro { task_key } => retro::print(&project, task_key),
-        Command::List => Store::list(&project),
-        Command::Show { id } => proposal_store(id)?.show(id),
-        Command::Merge { id } => proposal_store(id)?.merge(&project, id),
-        Command::Reject { id } => proposal_store(id)?.reject(&project, id),
-        Command::Draft { task, path } => proposal_store(task)?.draft(&project, task, &path),
-        Command::Submit { id, title, reason } => proposal_store(id)?.submit(id, title, reason),
+        Command::Init { agent, min_minutes } => install::install(&project, agent, min_minutes)?,
+        Command::Uninstall { agent } => install::uninstall(&project, agent)?,
+        Command::Doctor => return doctor::run(&project),
+        Command::Retro { task_key } => retro::print(&project, task_key)?,
+        Command::List => Store::list(&project)?,
+        Command::Show { id } => proposal_store(id)?.show(id)?,
+        Command::Merge { id } => proposal_store(id)?.merge(&project, id)?,
+        Command::Reject { id } => proposal_store(id)?.reject(&project, id)?,
+        Command::Draft { task, path } => proposal_store(task)?.draft(&project, task, &path)?,
+        Command::Submit { id, title, reason } => proposal_store(id)?.submit(id, title, reason)?,
         Command::Hook { .. } => unreachable!(),
     }
+    Ok(ExitCode::SUCCESS)
 }

@@ -1254,6 +1254,68 @@ fn proposal_commands_print_the_exact_review_text() {
     );
 }
 
+#[test]
+fn proposal_commands_accept_a_unique_id_prefix() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let a = project.task("prefix-a");
+    let b = project.task("prefix-b");
+    project.proposal(&a, "AGENTS.md", "Run cargo test.\n", "Root");
+    project.proposal(
+        &b,
+        ".agents/skills/docs/SKILL.md",
+        "Read the docs twice.\n",
+        "Docs",
+    );
+
+    // A sibling that differs from `a` only in its last character shares every shorter prefix.
+    let last = if a.ends_with('0') { "1" } else { "0" };
+    let twin = format!("{}{last}", &a[..a.len() - 1]);
+    let proposals = project.path(".ark/proposals");
+    fs::create_dir(proposals.join(&twin)).unwrap();
+    fs::copy(
+        proposals.join(&a).join("proposal.json"),
+        proposals.join(&twin).join("proposal.json"),
+    )
+    .unwrap();
+
+    let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let prefix_b = b[..(common + 1).max(4)].to_uppercase();
+    assert!(stdout(project.run(&["show", &prefix_b], "")).contains("Docs [pending]"));
+
+    for command in ["show", "merge", "reject"] {
+        let ambiguous = stderr(project.run(&[command, &a[..8]], ""));
+        assert!(
+            ambiguous.contains("matches several proposals"),
+            "{ambiguous}"
+        );
+        assert!(ambiguous.contains(&a) && ambiguous.contains(&twin));
+        assert!(stderr(project.run(&[command, &a[..3]], "")).contains("at least 4 characters"));
+        assert!(
+            stderr(project.run(&[command, "zzzz"], "")).contains("proposal zzzz does not exist")
+        );
+    }
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+    assert_eq!(stdout(project.run(&["list"], "")).lines().count(), 3);
+
+    assert_eq!(
+        stdout(project.run(&["merge", &prefix_b], "")),
+        format!("Merged {b} into .agents/skills/docs/SKILL.md.\n")
+    );
+    assert_eq!(
+        project.read(".agents/skills/docs/SKILL.md"),
+        "Read the docs twice.\n"
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+    assert!(stdout(project.run(&["show", &a], "")).contains("Root [pending]"));
+    assert_eq!(
+        stdout(project.run(&["reject", &twin], "")),
+        format!("Rejected {twin}.\n")
+    );
+    assert!(stdout(project.run(&["show", &a], "")).contains("Root [pending]"));
+}
+
 struct Ui {
     child: std::process::Child,
     // Keep the pipe open so later output from `ark ui` cannot fail with EPIPE.

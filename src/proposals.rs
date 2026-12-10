@@ -14,6 +14,8 @@ const TASK_DIRECTORY: &str = "tasks";
 const PROPOSAL_DIRECTORY: &str = "proposals";
 const RECORD: &str = "proposal.json";
 const EDIT: &str = "edit.md";
+/// The shortest proposal ID prefix that commands accept, as in git.
+pub const MIN_ID_PREFIX: usize = 4;
 
 pub struct Store {
     directory: Directory,
@@ -404,6 +406,41 @@ impl Store {
 
         record.set_status(Status::Rejected)?;
         Ok(())
+    }
+
+    /// Resolves a full proposal ID or a unique case-insensitive prefix of at least
+    /// [`MIN_ID_PREFIX`] characters. Fails instead of choosing when several proposals match.
+    pub fn resolve(&self, input: &str) -> Result<Uuid> {
+        if let Ok(id) = Uuid::parse_str(input) {
+            return Ok(id);
+        }
+        ensure!(
+            input.chars().count() >= MIN_ID_PREFIX,
+            "proposal ID prefix {input} is too short. Enter at least {MIN_ID_PREFIX} characters."
+        );
+        let prefix = input.to_ascii_lowercase();
+        let ids = match self.directory.child(PROPOSAL_DIRECTORY, false)? {
+            Some(proposals) => proposal_ids(&proposals)?,
+            None => Vec::new(),
+        };
+        let mut matches = ids
+            .into_iter()
+            .filter(|id| id.to_string().starts_with(&prefix));
+        match (matches.next(), matches.next()) {
+            (None, _) => bail!("proposal {input} does not exist"),
+            (Some(id), None) => Ok(id),
+            (Some(first), Some(second)) => {
+                let candidates = [first, second]
+                    .into_iter()
+                    .chain(matches)
+                    .map(|id| format!("\n  {id}"))
+                    .collect::<String>();
+                bail!(
+                    "proposal ID prefix {input} matches several proposals. \
+                     Enter more characters:{candidates}"
+                )
+            }
+        }
     }
 
     fn record(&self, id: Uuid) -> Result<Record> {

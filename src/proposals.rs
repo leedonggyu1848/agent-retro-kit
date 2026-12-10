@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use uuid::Uuid;
 
+use crate::diff3;
 use crate::files::Directory;
 use crate::project::{Project, text_file};
 
@@ -89,9 +90,18 @@ struct Change {
     /// Unix seconds when a person last replaced `contents` with `ark edit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edited_at: Option<u64>,
-    /// The contents the agent submitted, kept once a person edits them.
+    /// The contents the agent submitted, kept when an edit or rebase first changes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submitted_contents: Option<String>,
+}
+
+impl Change {
+    fn replace_contents(&mut self, contents: String) {
+        if self.contents != contents {
+            let submitted = std::mem::replace(&mut self.contents, contents);
+            self.submitted_contents.get_or_insert(submitted);
+        }
+    }
 }
 
 struct Record {
@@ -124,6 +134,12 @@ pub struct EditSnapshot {
     pub contents: String,
     pub path: PathBuf,
     record: Vec<u8>,
+}
+
+pub enum RebaseOutcome {
+    Updated,
+    Unchanged,
+    Conflict(String),
 }
 
 /// A merged or rejected proposal.
@@ -508,10 +524,50 @@ impl Store {
         let State::Submitted { change, .. } = &mut record.proposal.state else {
             unreachable!("editable proposals are submitted");
         };
-        let submitted = std::mem::replace(&mut change.contents, contents);
-        change.submitted_contents.get_or_insert(submitted);
+        change.replace_contents(contents);
         change.edited_at = Some(unix_now());
         record.save()
+    }
+
+    /// Updates a pending proposal's base and contents together after a clean merge.
+    pub fn rebase(self, project: &Project, id: Uuid) -> Result<RebaseOutcome> {
+        let snapshot = self.record(id)?;
+        let (status, change) = snapshot.pending(id)?;
+        ensure!(
+            status == Status::Pending,
+            "proposal {id} is being applied and cannot be rebased. Run `ark merge {id}` or `ark reject {id}` to finish."
+        );
+        let path = &snapshot.proposal.path;
+        let current = project.read_target(path)?;
+        if current == snapshot.proposal.base {
+            return Ok(RebaseOutcome::Unchanged);
+        }
+
+        // Release the lock during the diff, then recheck both inputs before saving.
+        drop(self);
+        let contents = match diff3::merge(&snapshot.proposal.base, &current, &change.contents) {
+            Ok(contents) => contents,
+            Err(regions) => return Ok(RebaseOutcome::Conflict(regions)),
+        };
+        let store =
+            Self::existing(project)?.context("retrospective state disappeared during rebase")?;
+        let mut record = store.record(id)?;
+        ensure!(
+            record.original == snapshot.original,
+            "proposal {id} changed during rebase. Try again."
+        );
+        ensure!(
+            project.read_target(path)? == current,
+            "{} changed during rebase. Try again.",
+            path.display()
+        );
+        let State::Submitted { change, .. } = &mut record.proposal.state else {
+            unreachable!("pending proposals are submitted");
+        };
+        change.replace_contents(contents);
+        record.proposal.base = current;
+        record.save()?;
+        Ok(RebaseOutcome::Updated)
     }
 
     /// Applies a pending proposal and returns the path it was merged into.

@@ -1,3 +1,4 @@
+mod diff3;
 mod doctor;
 mod edit;
 mod files;
@@ -21,7 +22,8 @@ use uuid::Uuid;
 use crate::install::{Agent, HookEvent};
 use crate::project::Project;
 use crate::proposals::{
-    PendingProposal, ProcessedProposal, ProposalDetail, Store, TargetStats, format_utc,
+    PendingProposal, ProcessedProposal, ProposalDetail, RebaseOutcome, Store, TargetStats,
+    format_utc,
 };
 
 #[derive(Parser)]
@@ -65,6 +67,11 @@ enum Command {
     },
     #[command(about = "Apply one pending proposal")]
     Merge {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
+    #[command(about = "Update a pending proposal against its current target")]
+    Rebase {
         /// A proposal ID or a unique prefix of at least 4 characters
         id: String,
     },
@@ -154,6 +161,22 @@ fn run(command: Command) -> Result<ExitCode> {
             let id = store.resolve(&id)?;
             let path = store.merge(&project, id)?;
             println!("Merged {id} into {}.", path.display());
+        }
+        Command::Rebase { id } => {
+            let store = proposal_store(&id)?;
+            let id = store.resolve(&id)?;
+            match store.rebase(&project, id)? {
+                RebaseOutcome::Updated => {
+                    println!("Rebased {id}. Review it with `ark show {id}`.");
+                }
+                RebaseOutcome::Unchanged => {
+                    println!("No changes. Proposal {id} already uses the current target.");
+                }
+                RebaseOutcome::Conflict(regions) => {
+                    eprint!("ark: proposal {id} has conflicts with the current target.\n{regions}");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
         }
         Command::Edit { id } => {
             let (id, snapshot) = {

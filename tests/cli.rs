@@ -1976,3 +1976,158 @@ fn edit_cleans_up_a_removed_file_and_keeps_text_that_is_not_utf8() {
     assert_eq!(fs::read(kept).unwrap(), b"\xff\n");
     assert_eq!(project.read(&path), record);
 }
+
+#[test]
+fn rebase_lets_two_non_overlapping_proposals_merge_in_order() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Build.\n\nTest.\n");
+    let first = project.task("first");
+    let second = project.task("second");
+    let first_contents = "Build with cargo.\n\nTest.\n";
+    let submitted = "Build.\n\nTest with cargo.\n";
+    let merged = "Build with cargo.\n\nTest with cargo.\n";
+    project.proposal(&first, "AGENTS.md", first_contents, "Build with cargo");
+    project.proposal(&second, "AGENTS.md", submitted, "Test with cargo");
+
+    stdout(project.run(&["merge", &first], ""));
+    assert!(stderr(project.run(&["merge", &second], "")).contains("changed since"));
+    assert_eq!(project.read("AGENTS.md"), first_contents);
+
+    assert_eq!(
+        stdout(project.run(&["rebase", &second[..8]], "")),
+        format!("Rebased {second}. Review it with `ark show {second}`.\n")
+    );
+    assert_eq!(project.read("AGENTS.md"), first_contents);
+    let record = project.path(&format!(".ark/proposals/{second}/proposal.json"));
+    let pending = read_record(&record);
+    assert_eq!(pending["base"], first_contents);
+    assert_eq!(pending["contents"], merged);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["submitted_contents"], submitted);
+    assert!(pending.get("edited_at").is_none());
+    assert!(pending.get("processed_at").is_none());
+    let show = stdout(project.run(&["show", &second], ""));
+    assert!(show.contains("[pending]") && show.contains("+Test with cargo."));
+
+    let before = fs::read(&record).unwrap();
+    assert!(stdout(project.run(&["rebase", &second], "")).starts_with("No changes."));
+    assert_eq!(fs::read(&record).unwrap(), before);
+
+    stdout(project.run(&["merge", &second], ""));
+    assert_eq!(project.read("AGENTS.md"), merged);
+    assert_eq!(read_record(&record)["status"], "merged");
+}
+
+#[test]
+fn rebase_conflict_leaves_target_and_proposal_byte_identical() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Base.\n");
+    let id = project.task("conflict");
+    project.proposal(&id, "AGENTS.md", "Agent.\n", "Agent version");
+    project.write("AGENTS.md", "Person.\n");
+    let paths = [
+        project.path("AGENTS.md"),
+        project.path(&format!(".ark/proposals/{id}/proposal.json")),
+        project.path(&format!(".ark/proposals/{id}/edit.md")),
+    ];
+    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+
+    let output = project.run(&["rebase", &id], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = stderr(output);
+    assert!(error.contains(
+        "<<<<<<< current target\nPerson.\n||||||| base\nBase.\n=======\nAgent.\n>>>>>>> proposal\n"
+    ));
+    assert_eq!(paths.map(|path| fs::read(path).unwrap()), before);
+    assert!(stdout(project.run(&["show", &id], "")).contains("[pending]"));
+}
+
+#[test]
+fn rebase_preserves_an_edit_and_leaves_the_other_proposal_pending() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Build.\n\nTest.\n");
+    let selected = project.task("selected");
+    let other = project.task("other");
+    project.proposal(&selected, "AGENTS.md", "Build.\n\nTest once.\n", "Test");
+    project.proposal(&other, "AGENTS.md", "Build.\n\nTest twice.\n", "Repeat");
+    stdout(project.edit(
+        &selected,
+        "printf 'Build.\n\nTest locally.\n' > \"$1\"",
+        &[],
+    ));
+    let selected_record = project.path(&format!(".ark/proposals/{selected}/proposal.json"));
+    let other_record = project.path(&format!(".ark/proposals/{other}/proposal.json"));
+    let edited = read_record(&selected_record);
+    let other_before = fs::read(&other_record).unwrap();
+    let current = "Build locally.\n\nTest.\n";
+    project.write("AGENTS.md", current);
+
+    stdout(project.run(&["rebase", &selected], ""));
+    let rebased = read_record(&selected_record);
+    assert_eq!(rebased["base"], current);
+    assert_eq!(rebased["status"], "pending");
+    assert_eq!(rebased["edited_at"], edited["edited_at"]);
+    assert_eq!(rebased["submitted_contents"], edited["submitted_contents"]);
+    assert_eq!(project.read("AGENTS.md"), current);
+
+    stdout(project.run(&["merge", &selected], ""));
+    assert_eq!(
+        project.read("AGENTS.md"),
+        "Build locally.\n\nTest locally.\n"
+    );
+    assert_eq!(fs::read(&other_record).unwrap(), other_before);
+    let list = stdout(project.run(&["list"], ""));
+    assert!(list.contains(&other) && !list.contains(&selected));
+}
+
+#[test]
+fn rebase_refuses_ineligible_proposals_and_missing_targets() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Base.\n");
+    let draft = project.task("draft");
+    stdout(project.run(&["draft", "--task", &draft, "AGENTS.md"], ""));
+    let submitted = project.task("submitted");
+    project.proposal(&submitted, "AGENTS.md", "Agent.\n", "Agent version");
+    let legacy = project.task("legacy");
+    project.proposal(&legacy, "AGENTS.md", "Agent.\n", "Legacy");
+    set_record(&project, &legacy, |record| {
+        record["path"] = json!("CLAUDE.md")
+    });
+    project.write("CLAUDE.md", "Legacy target.\n");
+    let applying_error = "is being applied and cannot be rebased";
+    for (status, error) in [
+        ("applying", applying_error),
+        ("merged", "is not pending"),
+        ("rejected", "is not pending"),
+    ] {
+        set_record(&project, &submitted, |record| {
+            record["status"] = json!(status)
+        });
+        let path = project.path(&format!(".ark/proposals/{submitted}/proposal.json"));
+        let before = fs::read(&path).unwrap();
+        assert!(stderr(project.run(&["rebase", &submitted], "")).contains(error));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    for (id, error) in [
+        (&draft, "is not pending"),
+        (&legacy, "is not a supported instruction file path"),
+    ] {
+        let path = project.path(&format!(".ark/proposals/{id}/proposal.json"));
+        let before = fs::read(&path).unwrap();
+        assert!(stderr(project.run(&["rebase", id], "")).contains(error));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    assert_eq!(project.read("AGENTS.md"), "Base.\n");
+    assert_eq!(project.read("CLAUDE.md"), "Legacy target.\n");
+
+    set_record(&project, &submitted, |record| {
+        record["status"] = json!("pending")
+    });
+    fs::remove_file(project.path("AGENTS.md")).unwrap();
+    let path = project.path(&format!(".ark/proposals/{submitted}/proposal.json"));
+    let before = fs::read(&path).unwrap();
+    assert!(stderr(project.run(&["rebase", &submitted], "")).contains("does not exist"));
+    assert!(!project.path("AGENTS.md").exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}

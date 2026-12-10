@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -697,6 +697,7 @@ fn portable_retro_creates_a_reviewable_proposal_without_installation() {
     let context = stdout(project.run(&["retro", "--task-key", "build-7"], ""));
     assert!(context.contains("AGENTS.md"));
     assert!(context.contains(".agents/skills/<name>/SKILL.md"));
+    assert!(context.contains("Create a new .agents/skills/<name>/SKILL.md only if"));
     for path in ["CLAUDE.md", "GEMINI.md", ".claude/skills/"] {
         assert!(!context.contains(path));
     }
@@ -2758,4 +2759,299 @@ fn selections_need_confirmation_and_all_selects_every_pending_proposal() {
     assert!(usage.contains("<ID>"));
     let usage = stderr(project.run(&["merge", &a, "--all"], ""));
     assert!(usage.contains("cannot be used with"));
+}
+
+const NEW_SKILL: &str = ".agents/skills/release-check/SKILL.md";
+const NEW_SKILL_TEXT: &str = "---\nname: release-check\ndescription: Use before tagging a release.\n---\n\nRun cargo test.\n";
+
+impl Project {
+    /// Drafts `path` and returns the copy to edit.
+    fn draft(&self, id: &str, path: &str) -> PathBuf {
+        PathBuf::from(stdout(self.run(&["draft", "--task", id, path], "")).trim_end())
+    }
+}
+
+#[test]
+fn new_skill_proposals_create_the_skill_directory_and_file() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("new-skill");
+    for (path, error) in [
+        (
+            ".agents/skills/Release/SKILL.md",
+            "not a valid new skill name",
+        ),
+        (
+            ".agents/skills/release_check/SKILL.md",
+            "not a valid new skill name",
+        ),
+        (
+            ".agents/skills/-release/SKILL.md",
+            "not a valid new skill name",
+        ),
+        (
+            ".agents/skills/release-/SKILL.md",
+            "not a valid new skill name",
+        ),
+        (
+            ".agents/skills/release--check/SKILL.md",
+            "not a valid new skill name",
+        ),
+        (
+            &format!(".agents/skills/{}/SKILL.md", "a".repeat(65)),
+            "not a valid new skill name",
+        ),
+        (
+            ".agents/skills/../SKILL.md",
+            "not a supported instruction file path",
+        ),
+        (
+            "/tmp/.agents/skills/release/SKILL.md",
+            "not a supported instruction file path",
+        ),
+        (
+            ".agents/skills/release/notes.md",
+            "not a supported instruction file path",
+        ),
+        (
+            ".claude/skills/release/SKILL.md",
+            "not a supported instruction file path",
+        ),
+        ("docs/SKILL.md", "not a supported instruction file path"),
+    ] {
+        assert!(
+            stderr(project.run(&["draft", "--task", &id, path], "")).contains(error),
+            "{path}"
+        );
+    }
+    assert!(!project.path(".agents").exists());
+    assert!(!project.path(&format!(".ark/proposals/{id}")).exists());
+
+    // The copy starts from frontmatter that names the skill. Submitting it needs a description.
+    let copy = project.draft(&id, NEW_SKILL);
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "---\nname: release-check\ndescription: \n---\n\n"
+    );
+    assert!(
+        stderr(project.run(&["submit", &id, "--title", "T", "--reason", "R"], ""))
+            .contains("needs a description")
+    );
+    fs::write(&copy, "---\nname: release\ndescription: Release.\n---\n").unwrap();
+    assert!(
+        stderr(project.run(&["submit", &id, "--title", "T", "--reason", "R"], ""))
+            .contains("needs `name: release-check`")
+    );
+    fs::write(&copy, "Run cargo test.\n").unwrap();
+    assert!(
+        stderr(project.run(&["submit", &id, "--title", "T", "--reason", "R"], ""))
+            .contains("must start with --- frontmatter")
+    );
+    fs::write(&copy, "").unwrap();
+    assert_eq!(project.submit(&id, "Empty"), "No changes to submit.\n");
+    fs::write(&copy, NEW_SKILL_TEXT).unwrap();
+    assert!(
+        project
+            .submit(&id, "Release check")
+            .contains("pending review")
+    );
+    assert!(!project.path(".agents").exists());
+
+    let record = read_record(&project.path(&format!(".ark/proposals/{id}/proposal.json")));
+    assert_eq!(record["new_file"], true);
+    assert_eq!(record["base"], "");
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        format!("{id}\tRelease check\t{NEW_SKILL}\tnew file\n")
+    );
+    assert_eq!(
+        stdout(project.run(&["list", "--target", "release-check"], "")),
+        stdout(project.run(&["list"], ""))
+    );
+    let show = stdout(project.run(&["show", &id], ""));
+    assert!(show.starts_with(&format!("Release check [pending, new file]\n{NEW_SKILL}\n")));
+    assert!(show.contains(&format!(
+        "--- /dev/null\n+++ b/{NEW_SKILL}\n@@ -0,0 +1,6 @@\n+---\n+name: release-check\n"
+    )));
+
+    assert_eq!(
+        stdout(project.run(&["merge", &id], "")),
+        format!("Merged {id} into {NEW_SKILL}.\n")
+    );
+    assert_eq!(project.read(NEW_SKILL), NEW_SKILL_TEXT);
+    let mode = fs::metadata(project.path(NEW_SKILL))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
+    assert_eq!(
+        fs::read_dir(project.path(".agents/skills/release-check"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+    assert!(stdout(project.run(&["show", &id], "")).contains("[merged, new file]"));
+    assert!(stdout(project.run(&["history"], "")).contains(&format!("merged\t{id}")));
+    assert!(stdout(project.run(&["stats"], "")).contains(&format!("{NEW_SKILL}\t1\t0\t1\t0")));
+
+    // The created skill is an existing file now, so the next proposal edits it.
+    let next = project.task("edit-new-skill");
+    let copy = project.draft(&next, NEW_SKILL);
+    assert_eq!(fs::read_to_string(copy).unwrap(), NEW_SKILL_TEXT);
+    let record = read_record(&project.path(&format!(".ark/proposals/{next}/proposal.json")));
+    assert!(record.get("new_file").is_none());
+}
+
+#[test]
+fn a_new_skill_created_before_merge_is_never_overwritten() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let first = project.task("first");
+    let second = project.task("second");
+    let other = project.task("other");
+    project.proposal(&first, NEW_SKILL, NEW_SKILL_TEXT, "First");
+    project.proposal(
+        &second,
+        NEW_SKILL,
+        &NEW_SKILL_TEXT.replace("Run cargo test.", "Run cargo test --release."),
+        "Second",
+    );
+    project.proposal(
+        &other,
+        ".agents/skills/docs/SKILL.md",
+        "---\nname: docs\ndescription: Use when writing docs.\n---\n",
+        "Docs",
+    );
+
+    // Rebase has nothing to update while the skill does not exist.
+    assert!(stdout(project.run(&["rebase", &first], "")).contains("No changes."));
+    // An edit keeps the frontmatter rules and saves like any other edit.
+    assert!(
+        stderr(project.edit(&first, "printf 'no frontmatter\\n' > \"$1\"", &[]))
+            .contains("frontmatter")
+    );
+    assert!(stderr(project.edit(&first, ": > \"$1\"", &[])).contains("the edit is empty"));
+    let edited = NEW_SKILL_TEXT.replace("Run cargo test.", "Run cargo test --locked.");
+    stdout(project.edit(&first, &format!("printf '%s' '{edited}' > \"$1\""), &[]));
+    assert!(stdout(project.run(&["show", &first], "")).contains("[pending, new file, edited]"));
+
+    stdout(project.run(&["merge", &first], ""));
+    assert_eq!(project.read(NEW_SKILL), edited);
+
+    // The second proposal for the same skill stops, and the merged file stays as it is.
+    let record = project.path(&format!(".ark/proposals/{second}/proposal.json"));
+    let before = fs::read(&record).unwrap();
+    for command in ["merge", "rebase"] {
+        let error = stderr(project.run(&[command, &second], ""));
+        assert!(error.contains("was created after proposal"), "{error}");
+        assert!(error.contains(&format!("ark reject {second}")), "{error}");
+        assert_eq!(fs::read(&record).unwrap(), before);
+    }
+    let error = stderr(project.run(&["merge", "--all", "--yes"], ""));
+    assert!(error.contains("1 of 2 proposals was not merged"), "{error}");
+    assert_eq!(project.read(NEW_SKILL), edited);
+    assert_eq!(
+        project.read(".agents/skills/docs/SKILL.md").lines().nth(1),
+        Some("name: docs")
+    );
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert!(stdout(project.run(&["list"], "")).contains(&second));
+    stdout(project.run(&["reject", &second], ""));
+    assert_eq!(project.read(NEW_SKILL), edited);
+
+    // A person creating the skill by hand, even as an empty directory with the file, wins.
+    let manual = project.task("manual");
+    project.proposal(
+        &manual,
+        ".agents/skills/manual/SKILL.md",
+        "---\nname: manual\ndescription: Agent version.\n---\n",
+        "Manual",
+    );
+    project.write(".agents/skills/manual/SKILL.md", "Written by hand.\n");
+    assert!(stderr(project.run(&["merge", &manual], "")).contains("was created after proposal"));
+    assert_eq!(
+        project.read(".agents/skills/manual/SKILL.md"),
+        "Written by hand.\n"
+    );
+    assert_eq!(
+        fs::read_dir(project.path(".agents/skills/manual"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(stdout(project.run(&["list"], "")).contains(&manual));
+}
+
+#[test]
+fn new_skills_are_not_created_through_symlinks() {
+    let project = Project::new();
+    let outside = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    fs::create_dir_all(project.path(".agents")).unwrap();
+    symlink(outside.0.path(), project.path(".agents/skills")).unwrap();
+    let id = project.task("symlink");
+    assert!(
+        stderr(project.run(&["draft", "--task", &id, NEW_SKILL], ""))
+            .contains("without following symlinks")
+    );
+
+    fs::remove_file(project.path(".agents/skills")).unwrap();
+    project.proposal(&id, NEW_SKILL, NEW_SKILL_TEXT, "Release check");
+    symlink(outside.0.path(), project.path(".agents/skills")).unwrap();
+    assert!(stderr(project.run(&["merge", &id], "")).contains("without following symlinks"));
+    assert_eq!(fs::read_dir(outside.0.path()).unwrap().count(), 0);
+    assert!(stdout(project.run(&["list"], "")).contains(&id));
+
+    // Directories that did not exist are created inside the project only.
+    fs::remove_file(project.path(".agents/skills")).unwrap();
+    fs::remove_dir(project.path(".agents")).unwrap();
+    stdout(project.run(&["merge", &id], ""));
+    assert_eq!(project.read(NEW_SKILL), NEW_SKILL_TEXT);
+}
+
+#[test]
+fn an_interrupted_new_skill_merge_completes_or_creates_the_file() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let written = project.task("written");
+    let missing = project.task("missing");
+    let recovered = project.task("recovered");
+    for (id, name) in [
+        (&written, "written"),
+        (&missing, "missing"),
+        (&recovered, "recovered"),
+    ] {
+        project.proposal(
+            id,
+            &format!(".agents/skills/{name}/SKILL.md"),
+            &format!("---\nname: {name}\ndescription: Use it.\n---\n"),
+            name,
+        );
+        set_record(&project, id, |record| record["status"] = json!("applying"));
+    }
+
+    // The file was created before the crash, so merge only records the result.
+    let text = "---\nname: written\ndescription: Use it.\n---\n";
+    project.write(".agents/skills/written/SKILL.md", text);
+    stdout(project.run(&["merge", &written], ""));
+    assert!(stdout(project.run(&["show", &written], "")).contains("[merged, new file]"));
+
+    // The crash came before the file was created, so merge creates it now.
+    stdout(project.run(&["merge", &missing], ""));
+    assert_eq!(
+        project.read(".agents/skills/missing/SKILL.md"),
+        "---\nname: missing\ndescription: Use it.\n---\n"
+    );
+
+    // A staged file left by the crash stops both commands until a person moves it.
+    let staged = format!(".agents/skills/recovered/.ark-{recovered}.tmp");
+    project.write(&staged, "staged");
+    for command in ["merge", "reject"] {
+        assert!(stderr(project.run(&[command, &recovered], "")).contains(&staged));
+    }
+    assert!(!project.path(".agents/skills/recovered/SKILL.md").exists());
+    fs::remove_file(project.path(&staged)).unwrap();
+    stdout(project.run(&["reject", &recovered], ""));
+    assert!(!project.path(".agents/skills/recovered/SKILL.md").exists());
 }

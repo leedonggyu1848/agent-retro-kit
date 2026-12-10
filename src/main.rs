@@ -429,19 +429,21 @@ fn print_list(proposals: &[PendingProposal], target: Option<&Path>) {
     }
     for proposal in proposals {
         println!(
-            "{}\t{}\t{}",
+            "{}\t{}\t{}{}",
             proposal.id,
             proposal.title,
-            proposal.path.display()
+            proposal.path.display(),
+            if proposal.new_file { "\tnew file" } else { "" }
         );
     }
 }
 
 fn print_detail(detail: &ProposalDetail) {
     println!(
-        "{} [{}{}]\n{}\n\n{}",
+        "{} [{}{}{}]\n{}\n\n{}",
         detail.title,
         detail.status,
+        if detail.new_file { ", new file" } else { "" },
         if detail.edited { ", edited" } else { "" },
         detail.path.display(),
         detail.reason

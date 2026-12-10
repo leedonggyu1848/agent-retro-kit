@@ -1,18 +1,20 @@
-//! A local review page served on 127.0.0.1.
+//! A local project page served on 127.0.0.1.
 //!
 //! Every page and API request must name this server as its `Host`, and a request that sends an
 //! `Origin` must come from this server. The page requires the per-run token in its query string,
 //! and the API requires it in the `X-Ark-Token` header, which a cross-origin page cannot send
-//! without a preflight that this server never approves. Each API request opens the proposal store
-//! and releases its lock before responding, so hooks never wait on a running UI.
+//! without a preflight that this server never approves. Proposal requests open the store and
+//! release its lock before responding, so hooks never wait on a running UI.
 
-use anyhow::{Context, Result, anyhow};
+mod skills;
+
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
 use crate::project::Project;
-use crate::proposals::Store;
+use crate::proposals::{STATE_DIRECTORY, Store};
 
 const INDEX: &str = include_str!("index.html");
 const SCRIPT: &str = include_str!("app.js");
@@ -22,6 +24,10 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; st
      connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub fn serve(project: Project, port: Option<u16>) -> Result<()> {
+    ensure!(
+        project.root.child(STATE_DIRECTORY, false)?.is_some(),
+        "no {STATE_DIRECTORY}/ state here. Run ark ui from the project root after ark init or ark retro."
+    );
     let server = Server::http(("127.0.0.1", port.unwrap_or(0)))
         .map_err(|error| anyhow!("{error}"))
         .with_context(|| match port {
@@ -81,15 +87,18 @@ impl Guard {
             }
             "/app.js" => content(SCRIPT, "text/javascript; charset=utf-8"),
             "/style.css" => content(STYLE, "text/css; charset=utf-8"),
-            "/api/proposals" => {
+            "/api/proposals" | "/api/skills" => {
                 let token = header(request, TOKEN_HEADER);
                 if !token.is_some_and(|token| self.valid_token(token)) {
                     return json_reply(403, json!({"error": "missing or invalid token"}));
                 }
+                if path == "/api/skills" {
+                    return json_reply(200, json!({ "skills": skills::list(project) }));
+                }
                 match Store::list(project) {
                     Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),
                     Err(error) => {
-                        eprintln!("ark: list proposals: {error:#}");
+                        eprintln!("ark: {path}: {error:#}");
                         json_reply(500, json!({ "error": format!("{error:#}") }))
                     }
                 }

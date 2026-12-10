@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, open, openat, renameat_with};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, open, openat, renameat_with};
 use rustix::io::Errno;
 use uuid::Uuid;
 
@@ -465,6 +465,12 @@ impl Directory {
         lock.lock()
             .with_context(|| format!("lock {}", self.path.display()))?;
         Ok(lock)
+    }
+
+    pub fn entry_type(&self, name: &str) -> Result<FileType> {
+        let stat = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("inspect {}", self.path.join(name).display()))?;
+        Ok(FileType::from_raw_mode(stat.st_mode))
     }
 
     pub fn names(&self) -> Result<Vec<String>> {

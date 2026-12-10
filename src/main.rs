@@ -6,6 +6,7 @@ mod project;
 mod proposals;
 mod retro;
 mod turn;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use crate::install::{Agent, HookEvent};
 use crate::project::Project;
-use crate::proposals::Store;
+use crate::proposals::{PendingProposal, ProposalDetail, Store};
 
 #[derive(Parser)]
 #[command(version, about = "Review coding agent retrospective proposals")]
@@ -58,6 +59,12 @@ enum Command {
     Merge { id: Uuid },
     #[command(about = "Reject one pending proposal")]
     Reject { id: Uuid },
+    #[command(about = "Serve a local page that lists pending proposals")]
+    Ui {
+        /// Listen on this port of 127.0.0.1. Defaults to a free port chosen by the OS.
+        #[arg(long, value_name = "N")]
+        port: Option<u16>,
+    },
     #[command(hide = true)]
     Hook {
         #[arg(long, value_enum, default_value = "claude")]
@@ -106,13 +113,45 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Uninstall { agent } => install::uninstall(&project, agent)?,
         Command::Doctor => return doctor::run(&project),
         Command::Retro { task_key } => retro::print(&project, task_key)?,
-        Command::List => Store::list(&project)?,
-        Command::Show { id } => proposal_store(id)?.show(id)?,
-        Command::Merge { id } => proposal_store(id)?.merge(&project, id)?,
-        Command::Reject { id } => proposal_store(id)?.reject(&project, id)?,
+        Command::List => print_list(&Store::list(&project)?),
+        Command::Show { id } => print_detail(&proposal_store(id)?.show(id)?),
+        Command::Merge { id } => {
+            let path = proposal_store(id)?.merge(&project, id)?;
+            println!("Merged {id} into {}.", path.display());
+        }
+        Command::Reject { id } => {
+            proposal_store(id)?.reject(&project, id)?;
+            println!("Rejected {id}.");
+        }
+        Command::Ui { port } => ui::serve(project, port)?,
         Command::Draft { task, path } => proposal_store(task)?.draft(&project, task, &path)?,
         Command::Submit { id, title, reason } => proposal_store(id)?.submit(id, title, reason)?,
         Command::Hook { .. } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_list(proposals: &[PendingProposal]) {
+    if proposals.is_empty() {
+        println!("No pending proposals.");
+    }
+    for proposal in proposals {
+        println!(
+            "{}\t{}\t{}",
+            proposal.id,
+            proposal.title,
+            proposal.path.display()
+        );
+    }
+}
+
+fn print_detail(detail: &ProposalDetail) {
+    println!(
+        "{} [{}]\n{}\n\n{}",
+        detail.title,
+        detail.status,
+        detail.path.display(),
+        detail.reason
+    );
+    print!("{}", detail.diff);
 }

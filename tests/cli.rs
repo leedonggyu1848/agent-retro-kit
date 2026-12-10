@@ -1223,3 +1223,140 @@ fn a_turn_start_in_the_future_counts_as_long() {
     let stop = stop_input(root, "future", false);
     task_id(&stdout(project.run_in(root, &["hook"], &stop, true)));
 }
+
+#[test]
+fn proposal_commands_print_the_exact_review_text() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("exact");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Document cargo test");
+
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        format!("{id}\tDocument cargo test\tAGENTS.md\n")
+    );
+    assert_eq!(
+        stdout(project.run(&["show", &id], "")),
+        "Document cargo test [pending]\nAGENTS.md\n\n\
+         Observed a missing test command during the task.\n\
+         --- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-Run checks.\n+Run cargo test.\n"
+    );
+    assert_eq!(
+        stdout(project.run(&["merge", &id], "")),
+        format!("Merged {id} into AGENTS.md.\n")
+    );
+
+    let rejected = project.task("rejected");
+    project.proposal(&rejected, "AGENTS.md", "Run cargo test twice.\n", "Twice");
+    assert_eq!(
+        stdout(project.run(&["reject", &rejected], "")),
+        format!("Rejected {rejected}.\n")
+    );
+}
+
+struct Ui {
+    child: std::process::Child,
+    port: u16,
+    token: String,
+}
+
+impl Ui {
+    fn start(project: &Project) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
+            .arg("ui")
+            .current_dir(project.0.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let url = line.split_whitespace().last().unwrap();
+        let (address, token) = url
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .split_once("/?token=")
+            .unwrap();
+        Self {
+            child,
+            port: address.parse().unwrap(),
+            token: token.to_owned(),
+        }
+    }
+
+    fn get(&self, target: &str, headers: &[(&str, String)]) -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let mut request = format!("GET {target} HTTP/1.1\r\nConnection: close\r\n");
+        if !headers.iter().any(|(name, _)| *name == "Host") {
+            request.push_str(&format!("Host: 127.0.0.1:{}\r\n", self.port));
+        }
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
+        let status = response.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = response.split_once("\r\n\r\n").unwrap().1.to_owned();
+        (status, body)
+    }
+
+    fn api(&self, headers: &[(&str, String)]) -> (u16, String) {
+        self.get("/api/proposals", headers)
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn ui_serves_pending_proposals_only_to_its_own_page() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let ui = Ui::start(&project);
+    let token = || ("X-Ark-Token", ui.token.clone());
+
+    let (status, page) = ui.get(&format!("/?token={}", ui.token), &[]);
+    assert_eq!(status, 200);
+    assert!(page.contains("/app.js"));
+    assert_eq!(ui.get("/", &[]).0, 403);
+    assert_eq!(ui.get("/?token=wrong", &[]).0, 403);
+    assert_eq!(ui.get("/app.js", &[]).0, 200);
+
+    let (status, body) = ui.api(&[token()]);
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"proposals": []})
+    );
+
+    // Hooks finish while the UI keeps running, and the next request sees their proposal.
+    let id = project.task("ui");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Document cargo test");
+    let (status, body) = ui.api(&[token()]);
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"proposals": [{"id": id, "title": "Document cargo test", "path": "AGENTS.md"}]})
+    );
+
+    assert_eq!(ui.api(&[]).0, 403);
+    assert_eq!(ui.api(&[("X-Ark-Token", "wrong".to_owned())]).0, 403);
+    assert_eq!(
+        ui.api(&[token(), ("Origin", "http://evil.example".to_owned())])
+            .0,
+        403
+    );
+    let rebound = ("Host", format!("evil.example:{}", ui.port));
+    assert_eq!(ui.api(&[token(), rebound]).0, 403);
+    let own_origin = ("Origin", format!("http://127.0.0.1:{}", ui.port));
+    assert_eq!(ui.api(&[token(), own_origin]).0, 200);
+}

@@ -1,0 +1,32 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+}
+
+main {
+  max-width: 960px;
+  margin: 2rem auto;
+  padding: 0 1rem;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 0.5rem;
+  border-bottom: 1px solid #8884;
+  text-align: left;
+  vertical-align: top;
+}
+
+td:first-child {
+  font-family: ui-monospace, monospace;
+  font-size: 0.85em;
+}
+
+.hint {
+  color: #888;
+}

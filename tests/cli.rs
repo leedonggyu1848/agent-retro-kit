@@ -2344,6 +2344,29 @@ fn list_filters_pending_proposals_by_target_or_skill_name() {
         stdout(project.run(&["list", "--target", "review"], "")),
         "No pending proposals for review.\n"
     );
+    // A file name that is itself a target does not also select a skill with that name.
+    project.write(".agents/skills/AGENTS.md/SKILL.md", "Odd skill.\n");
+    let odd = project.task("filter-odd");
+    project.proposal(
+        &odd,
+        ".agents/skills/AGENTS.md/SKILL.md",
+        "Odd skill twice.\n",
+        "Odd",
+    );
+    assert_eq!(
+        stdout(project.run(&["list", "--target", "AGENTS.md"], "")),
+        format!("{a}\tA\tAGENTS.md\n")
+    );
+    for args in [
+        &["list", "--target", "docs/.."][..],
+        &["history", "--target", "/AGENTS.md"],
+    ] {
+        let error = stderr(project.run(args, ""));
+        assert!(
+            error.contains("is not a path inside the project"),
+            "{error}"
+        );
+    }
     assert_eq!(
         stdout(project.run(&["stats", "--target", "docs"], "")),
         "target\ttotal\tpending\tmerged\trejected\tmerge rate\treject rate\n\
@@ -2378,7 +2401,7 @@ fn merge_and_reject_take_several_ids_and_report_each() {
     assert_eq!(project.read("AGENTS.md"), "Run cargo test.\n");
 
     // Failures are reported and do not stop the remaining proposals.
-    let output = project.run(&["reject", a, "zzzz", c, d], "");
+    let output = project.run(&["reject", a, "zzzz", c, "zzzz", d], "");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!("Rejected {c}.\nRejected {d}.\n")
@@ -2426,6 +2449,8 @@ fn merging_a_target_selection_stops_later_proposals_for_the_same_file() {
             "Selected 2 proposals:\n\
              {first}\tFirst\tAGENTS.md\n\
              {second}\tSecond\tAGENTS.md\n\
+             2 proposals target AGENTS.md. Only the first, {first}, will be merged. \
+             The rest will stay pending until you run `ark rebase` on them.\n\
              Merged {first} into AGENTS.md.\n"
         )
     );
@@ -2435,7 +2460,7 @@ fn merging_a_target_selection_stops_later_proposals_for_the_same_file() {
         format!(
             "ark: {}/AGENTS.md changed since the proposal was drafted. Proposal {second} is still pending. \
              Run `ark rebase {second}` to update it, then merge it again.\n\
-             ark: 1 of 2 proposals were not merged: {second}\n",
+             ark: 1 of 2 proposals was not merged: {second}\n",
             root.display()
         )
     );

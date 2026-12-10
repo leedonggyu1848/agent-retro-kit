@@ -360,6 +360,7 @@ impl Store {
     /// Returns submitted proposals that still wait for review, optionally only those for
     /// `target`, ordered by ID.
     pub fn list(project: &Project, target: Option<&Path>) -> Result<Vec<PendingProposal>> {
+        target.map(check_target_filter).transpose()?;
         let store = Self::existing(project)?;
         let proposals = store
             .as_ref()
@@ -449,6 +450,7 @@ impl Store {
     /// Reads every submitted proposal, optionally only those for `target`, ordered by ID.
     /// The lock is released before returning, and no record is rewritten.
     fn submitted(project: &Project, target: Option<&Path>) -> Result<Vec<(Uuid, Proposal)>> {
+        target.map(check_target_filter).transpose()?;
         let Some(store) = Self::existing(project)? else {
             return Ok(Vec::new());
         };
@@ -771,26 +773,55 @@ impl std::fmt::Display for StaleProposal {
 impl std::error::Error for StaleProposal {}
 
 /// Whether a `--target` filter selects a proposal for `path`. The filter is a path relative
-/// to the project root, compared without `./` or a trailing `/`, or a skill name that
-/// selects `<config>/skills/<name>/SKILL.md`.
+/// to the project root, compared without `./` or a trailing `/`. A single name that is not
+/// itself an instruction file path is a skill name, which selects
+/// `.agents/skills/<name>/SKILL.md` and `.claude/skills/<name>/SKILL.md`.
 pub fn target_matches(filter: &Path, path: &Path) -> bool {
     let filter = normalize_target(filter);
     let path = normalize_target(path);
     if filter == path {
         return true;
     }
+    if Project::is_target_path(&filter) {
+        return false;
+    }
     let [Component::Normal(skill)] = filter.components().collect::<Vec<_>>()[..] else {
         return false;
     };
     matches!(
         path.components().collect::<Vec<_>>()[..],
-        [Component::Normal(_), Component::Normal(skills), Component::Normal(name), Component::Normal(file)]
-            if skills == "skills" && name == skill && file == "SKILL.md"
+        [
+            Component::Normal(config),
+            Component::Normal(skills),
+            Component::Normal(name),
+            Component::Normal(file),
+        ] if (config == ".agents" || config == ".claude")
+            && skills == "skills"
+            && name == skill
+            && file == "SKILL.md"
     )
 }
 
+/// Rejects `--target` filters that cannot name a file inside the project, such as
+/// absolute paths or paths with `..`.
+pub fn check_target_filter(filter: &Path) -> Result<()> {
+    let inside = filter
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    ensure!(
+        inside
+            && filter
+                .components()
+                .any(|component| matches!(component, Component::Normal(_))),
+        "target {} is not a path inside the project. \
+         Enter a path as shown by `ark list`, or a skill name.",
+        filter.display()
+    );
+    Ok(())
+}
+
 /// Compares target paths written as `AGENTS.md` and `./AGENTS.md` as the same file.
-fn normalize_target(path: &Path) -> PathBuf {
+pub fn normalize_target(path: &Path) -> PathBuf {
     path.components()
         .filter(|component| !matches!(component, Component::CurDir))
         .collect()
@@ -863,6 +894,25 @@ mod tests {
             Path::new("AGENTS.md")
         ));
         assert!(!target_matches(Path::new("SKILL.md"), skill));
+        // A file name that is itself a target is not also a skill name.
+        for (filter, path) in [
+            ("AGENTS.md", ".agents/skills/AGENTS.md/SKILL.md"),
+            ("CLAUDE.md", ".claude/skills/CLAUDE.md/SKILL.md"),
+        ] {
+            assert!(
+                !target_matches(Path::new(filter), Path::new(path)),
+                "{filter}"
+            );
+        }
+        // Only the skill directories count, not any first directory.
+        assert!(!target_matches(
+            Path::new("review"),
+            Path::new("docs/skills/review/SKILL.md")
+        ));
+        for filter in ["docs/..", "/AGENTS.md", "..", ".", ""] {
+            assert!(check_target_filter(Path::new(filter)).is_err(), "{filter}");
+        }
+        assert!(check_target_filter(Path::new("./AGENTS.md")).is_ok());
     }
 
     #[test]

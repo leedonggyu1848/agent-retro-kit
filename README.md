@@ -95,7 +95,7 @@ ark list
 ark show "$PROPOSAL_ID"
 ```
 
-`ark list --target <경로>`는 그 대상 파일의 제안만 보여 줍니다. 경로는 `ark list`에 표시되는 프로젝트 루트 기준 경로이며 앞의 `./`와 끝의 `/`는 무시합니다. 경로 대신 스킬 이름(예: `docs`)을 주면 `.agents/skills/docs/SKILL.md`와 예전 경로 `.claude/skills/docs/SKILL.md`를 대상으로 한 제안을 보여 줍니다. 해당 제안이 없으면 `No pending proposals for <경로>.`를 출력합니다.
+`ark list --target <경로>`는 그 대상 파일의 제안만 보여 줍니다. 경로는 `ark list`에 표시되는 프로젝트 루트 기준 경로이며 앞의 `./`와 끝의 `/`는 무시합니다. 경로 대신 스킬 이름(예: `docs`)을 주면 `.agents/skills/docs/SKILL.md`와 예전 경로 `.claude/skills/docs/SKILL.md`를 대상으로 한 제안을 보여 줍니다. `AGENTS.md`처럼 그 자체가 대상 파일 경로인 이름은 스킬 이름으로 보지 않습니다. 절대 경로나 `..`가 들어간 경로는 오류로 거부합니다. 해당 제안이 없으면 `No pending proposals for <경로>.`를 출력합니다.
 
 `ark show`에서 관찰한 문제, 수정 이유, 적용할 diff를 확인합니다. 적용하려면 `merge`를 실행합니다.
 
@@ -142,7 +142,7 @@ ark reject --all --yes
 
 제안은 하나씩 따로 처리합니다. 성공하면 ID 하나일 때와 같은 `Merged <ID> into <경로>.` 또는 `Rejected <ID>.`를 출력합니다. 이미 처리한 제안, 없는 ID, 여러 제안과 일치하는 앞부분처럼 처리할 수 없는 제안은 표준 오류에 이유를 출력하고 나머지 제안을 계속 처리합니다. 하나라도 실패하면 마지막에 `<N> of <M> proposals were not merged: <ID>, ...`를 출력하고 종료 코드 1을 반환합니다. 이미 처리한 제안의 상태는 그대로 기록되어 있습니다.
 
-같은 파일을 대상으로 한 제안 여러 개를 함께 적용하면 첫 제안이 대상 파일을 바꾸므로, 뒤 제안은 원본이 바뀐 제안으로 중단되고 대기 상태로 남습니다. 대상 파일을 덮어쓰지 않습니다. 오류에 안내된 대로 `ark rebase "$PROPOSAL_ID"`로 갱신하고 `ark show`로 확인한 뒤 다시 `merge`합니다.
+같은 파일을 대상으로 한 제안 여러 개를 함께 적용하면 첫 제안이 대상 파일을 바꾸므로, 뒤 제안은 원본이 바뀐 제안으로 중단되고 대기 상태로 남습니다. `--all`이나 `--target`으로 고른 목록에 이런 제안이 있으면 확인 전에 `<N> proposals target <경로>. Only the first, <ID>, will be merged.`로 알립니다. 대상 파일을 덮어쓰지 않습니다. 오류에 안내된 대로 `ark rebase "$PROPOSAL_ID"`로 갱신하고 `ark show`로 확인한 뒤 다시 `merge`합니다.
 
 ### 제안을 고친 뒤 적용하기
 

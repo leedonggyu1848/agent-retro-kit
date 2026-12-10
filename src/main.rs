@@ -24,7 +24,7 @@ use crate::install::{Agent, HookEvent};
 use crate::project::Project;
 use crate::proposals::{
     PendingProposal, ProcessedProposal, ProposalDetail, RebaseOutcome, StaleProposal, Store,
-    TargetStats, format_utc,
+    TargetStats, format_utc, normalize_target,
 };
 
 #[derive(Parser)]
@@ -314,6 +314,9 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
         let count = plural(pending.len());
         println!("Selected {count}:");
         print_list(&pending, target);
+        if let Action::Merge = action {
+            print_shared_targets(&pending);
+        }
         if !selection.yes {
             // The lock is not held while waiting for an answer, so hooks keep running.
             ensure!(
@@ -335,10 +338,14 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
     };
 
     let store = Store::existing(project)?.with_context(|| missing_state(&inputs))?;
+    let mut seen_inputs = HashSet::new();
     let mut seen = HashSet::new();
     let mut total = 0;
     let mut failed = Vec::new();
     for input in &inputs {
+        if !seen_inputs.insert(input.as_str()) {
+            continue;
+        }
         total += 1;
         let id = match store.resolve(input) {
             Ok(id) => id,
@@ -368,13 +375,34 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
         return Ok(ExitCode::SUCCESS);
     }
     eprintln!(
-        "ark: {} of {} were not {}: {}",
+        "ark: {} of {} {} not {}: {}",
         failed.len(),
         plural(total),
+        if failed.len() == 1 { "was" } else { "were" },
         action.past(),
         failed.join(", ")
     );
     Ok(ExitCode::FAILURE)
+}
+
+/// Warns that later proposals for a target will stop once the first one changes it.
+fn print_shared_targets(proposals: &[PendingProposal]) {
+    let mut targets = BTreeMap::<PathBuf, Vec<Uuid>>::new();
+    for proposal in proposals {
+        targets
+            .entry(normalize_target(&proposal.path))
+            .or_default()
+            .push(proposal.id);
+    }
+    for (path, ids) in targets.iter().filter(|(_, ids)| ids.len() > 1) {
+        println!(
+            "{} target {}. Only the first, {}, will be merged. \
+             The rest will stay pending until you run `ark rebase` on them.",
+            plural(ids.len()),
+            path.display(),
+            ids[0]
+        );
+    }
 }
 
 fn plural(count: usize) -> String {

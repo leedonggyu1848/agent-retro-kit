@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::files::Directory;
 use crate::project::{Project, text_file};
 
-const STATE_DIRECTORY: &str = ".ark";
+pub const STATE_DIRECTORY: &str = ".ark";
 const TASK_DIRECTORY: &str = "tasks";
 const PROPOSAL_DIRECTORY: &str = "proposals";
 const RECORD: &str = "proposal.json";

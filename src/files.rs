@@ -131,6 +131,25 @@ impl Directory {
         self.replace_tracked(name, expected, contents, Uuid::new_v4())
     }
 
+    /// Runs a follow-up after publishing the file and restores it if that step fails.
+    pub fn replace_then(
+        &self,
+        name: &str,
+        expected: Option<&[u8]>,
+        contents: &[u8],
+        after_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.replace_file(
+            OsStr::new(name),
+            expected,
+            contents,
+            &replacement_name(Uuid::new_v4()),
+            after_publish,
+            |_| {},
+        )
+        .with_context(|| format!("update {}", self.path.join(name).display()))
+    }
+
     pub fn replace_tracked(
         &self,
         name: impl AsRef<OsStr>,
@@ -144,6 +163,7 @@ impl Directory {
             expected,
             contents,
             &replacement_name(operation),
+            || Ok(()),
             |_| {},
         )
         .with_context(|| format!("update {}", self.path.join(name).display()))
@@ -168,6 +188,7 @@ impl Directory {
         expected: Option<&[u8]>,
         contents: &[u8],
         temporary: &str,
+        after_publish: impl FnOnce() -> Result<()>,
         mut before_rename: impl FnMut(RenameStep),
     ) -> Result<()> {
         let mut file = File::from(openat(
@@ -194,6 +215,7 @@ impl Directory {
             file.sync_all()?;
 
             before_rename(RenameStep::Publish);
+            let staged = file.metadata()?;
             let Some(current) = current else {
                 renameat_with(&self.fd, temporary, &self.fd, name, RenameFlags::NOREPLACE)
                     .map_err(|error| match error {
@@ -203,10 +225,43 @@ impl Directory {
                         other => other.into(),
                     })?;
                 remove_temporary = false;
-                return Ok(rustix::fs::fsync(&self.fd)?);
+                if let Err(error) = rustix::fs::fsync(&self.fd)
+                    .map_err(Into::into)
+                    .and_then(|()| after_publish())
+                {
+                    self.verify_staged_file(name, &staged, contents)
+                        .and_then(|()| {
+                            renameat_with(
+                                &self.fd,
+                                name,
+                                &self.fd,
+                                temporary,
+                                RenameFlags::NOREPLACE,
+                            )?;
+                            Ok(())
+                        })
+                        .with_context(|| {
+                            format!(
+                                "restore absence of {} after {error:#}",
+                                self.path.join(name).display()
+                            )
+                        })?;
+                    if let Err(conflict) = self.verify_staged_file(temporary, &staged, contents) {
+                        renameat_with(&self.fd, temporary, &self.fd, name, RenameFlags::NOREPLACE)
+                            .with_context(|| {
+                                format!(
+                                    "{conflict}; inspect the recovery file at {}",
+                                    self.path.join(temporary).display()
+                                )
+                            })?;
+                        return Err(error.context(conflict));
+                    }
+                    remove_temporary = true;
+                    return Err(error);
+                }
+                return Ok(());
             };
 
-            let staged = file.metadata()?;
             renameat_with(&self.fd, temporary, &self.fd, name, RenameFlags::EXCHANGE).map_err(
                 |error| match error {
                     Errno::NOENT => {
@@ -219,7 +274,7 @@ impl Directory {
 
             let recovery_path = self.path.join(temporary);
             let displaced = self.read(temporary);
-            if displaced.as_ref().is_ok_and(|snapshot| {
+            let failure = if displaced.as_ref().is_ok_and(|snapshot| {
                 snapshot.as_ref().is_some_and(|snapshot| {
                     snapshot.contents == current.contents
                         && snapshot.metadata.permissions().mode()
@@ -232,11 +287,16 @@ impl Directory {
                         recovery_path.display()
                     )
                 })?;
-                remove_temporary = true;
-                return Ok(());
-            }
-
-            let conflict = "the file changed while the update was in progress";
+                match after_publish() {
+                    Ok(()) => {
+                        remove_temporary = true;
+                        return Ok(());
+                    }
+                    Err(error) => error,
+                }
+            } else {
+                anyhow!("the file changed while the update was in progress")
+            };
             (|| {
                 self.verify_staged_file(name, &staged, contents)?;
                 before_rename(RenameStep::Restore);
@@ -246,12 +306,12 @@ impl Directory {
             })()
             .with_context(|| {
                 format!(
-                    "{conflict}; inspect the recovery file at {}",
+                    "{failure:#}; inspect the recovery file at {}",
                     recovery_path.display()
                 )
             })?;
             remove_temporary = true;
-            Err(anyhow!(conflict))
+            Err(failure)
         })();
 
         if remove_temporary {
@@ -368,6 +428,7 @@ mod tests {
                 Some(b"basis"),
                 b"proposal",
                 "staged",
+                || Ok(()),
                 |step| {
                     if step == RenameStep::Publish {
                         editor_save(root, b"user edit");
@@ -386,9 +447,14 @@ mod tests {
         let root = project.path();
         let directory = Directory::open(root).unwrap();
         let error = directory
-            .replace_file(OsStr::new("target"), None, b"proposal", "staged", |_| {
-                editor_save(root, b"user edit");
-            })
+            .replace_file(
+                OsStr::new("target"),
+                None,
+                b"proposal",
+                "staged",
+                || Ok(()),
+                |_| editor_save(root, b"user edit"),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("created"));
         assert_eq!(fs::read(root.join("target")).unwrap(), b"user edit");
@@ -409,6 +475,7 @@ mod tests {
                 Some(b"basis"),
                 b"proposal",
                 &staged,
+                || Ok(()),
                 |step| {
                     let contents: &[u8] = match step {
                         RenameStep::Publish => b"first editor save",
@@ -441,6 +508,7 @@ mod tests {
                 Some(b"basis"),
                 b"proposal",
                 "staged",
+                || Ok(()),
                 |step| {
                     if step == RenameStep::Publish {
                         symlink("external", root.join("editor-staged")).unwrap();
@@ -456,5 +524,28 @@ mod tests {
         );
         assert_eq!(fs::read(root.join("external")).unwrap(), b"external");
         assert!(!root.join("staged").exists());
+    }
+
+    #[test]
+    fn a_failed_follow_up_restores_the_original_file_or_its_absence() {
+        for original in [None, Some(b"original".as_slice())] {
+            let project = tempfile::tempdir().unwrap();
+            let root = project.path();
+            if let Some(original) = original {
+                editor_save(root, original);
+            }
+            let directory = Directory::open(root).unwrap();
+            let error = directory
+                .replace_then("target", original, b"new", || {
+                    assert_eq!(fs::read(root.join("target")).unwrap(), b"new");
+                    Err(anyhow!("follow-up failed"))
+                })
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("follow-up failed"));
+            assert_eq!(
+                directory.read("target").unwrap().map(|file| file.contents),
+                original.map(<[u8]>::to_vec),
+            );
+        }
     }
 }

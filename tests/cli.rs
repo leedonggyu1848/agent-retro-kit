@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::{Seek, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -268,6 +268,7 @@ fn init_updates_only_the_launcher_after_approval() {
     let updated = project.read(SETTINGS);
     let mut expected: Value = serde_json::from_str(&original).unwrap();
     expected["hooks"]["Stop"][1]["hooks"][0]["command"] = json!(new);
+    expected["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = json!(new);
     assert_eq!(serde_json::from_str::<Value>(&updated).unwrap(), expected);
     stdout(project.run_with(&new, cwd, &["init"], "", false));
     assert_eq!(project.read(SETTINGS), updated);
@@ -736,6 +737,12 @@ fn codex_stops_claim_one_task_per_turn_and_continue_once() {
     assert_eq!(stop("turn-1", false), json!({}));
     assert_eq!(stop("turn-2", true), json!({}));
     assert_eq!(stop("turn-2", false)["decision"], "block");
+
+    let submit = json!({"cwd":project.0.path(),"session_id":"session-1","turn_id":"turn-3",
+        "hook_event_name":"UserPromptSubmit","prompt":"next"});
+    let args = ["hook", "--agent", "codex", "--event", "turn-start"];
+    assert_eq!(stdout(project.run(&args, &submit.to_string())), "");
+    assert_eq!(stop("turn-3", false), json!({}));
 }
 
 #[test]
@@ -773,6 +780,13 @@ fn agy_continues_each_completed_turn_once_in_its_workspace() {
         first_id,
         context_task_id(second["reason"].as_str().unwrap())
     );
+    let mut subagent = input.clone();
+    subagent["conversationId"] = json!("subagent-1");
+    subagent["rootConversationId"] = json!("session-1");
+    assert_eq!(stop(&subagent)["decision"], "allow");
+    let mut root = input.clone();
+    root["rootConversationId"] = json!("session-1");
+    assert_eq!(stop(&root)["decision"], "continue");
     input["continuationActive"] = json!(true);
     assert_eq!(stop(&input)["decision"], "allow");
     assert!(!project.path(".ark").exists());
@@ -817,4 +831,356 @@ fn native_hooks_use_the_configured_project_inside_a_checkout() {
         assert!(!cwd.join(".ark").exists());
         assert!(!root.join(".ark").exists());
     }
+}
+
+fn turn_records(project: &Project) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(project.path(".ark/turns")) else {
+        return Vec::new();
+    };
+    let mut records: Vec<_> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    records.sort();
+    records
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn read_record(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Moves the recorded turn start `seconds` into the past.
+fn backdate(path: &Path, seconds: u64) {
+    let mut record = read_record(path);
+    record["started_at"] = json!(unix_now() - seconds);
+    fs::write(path, record.to_string()).unwrap();
+}
+
+fn task_count(project: &Project) -> usize {
+    fs::read_dir(project.path(".ark/tasks")).map_or(0, |entries| entries.count())
+}
+
+#[test]
+fn hooks_recover_from_corrupt_turn_state_for_each_agent() {
+    for (agent, skip_output) in [
+        ("claude", ""),
+        ("codex", "{}\n"),
+        ("agy", "{\"decision\":\"allow\"}\n"),
+    ] {
+        let project = Project::new();
+        let root = project.0.path();
+        let init = |minutes: &str| {
+            stdout(project.run(&["init", "--agent", agent, "--min-minutes", minutes], "y\n"))
+        };
+        let submit = if agent == "agy" {
+            json!({"workspacePaths": [root], "conversationId": "session-1", "invocationNum": 0})
+        } else {
+            json!({"cwd": root, "session_id": "session-1"})
+        };
+        let start = || {
+            stdout(project.run(
+                &["hook", "--agent", agent, "--event", "turn-start"],
+                &submit.to_string(),
+            ))
+        };
+        let stop = |turn: &str| {
+            let input = match agent {
+                "agy" => json!({"workspacePaths": [root], "conversationId": "session-1",
+                    "fullyIdle": true, "executionNum": 0, "terminationReason": "NO_TOOL_CALL"}),
+                "codex" => json!({"cwd": root, "session_id": "session-1",
+                    "turn_id": turn, "stop_hook_active": false}),
+                _ => {
+                    return stdout(
+                        project.run(&["hook", "--agent", agent], &stop_input(root, turn, false)),
+                    );
+                }
+            };
+            stdout(project.run(&["hook", "--agent", agent], &input.to_string()))
+        };
+
+        init("5");
+        start();
+        let [record] = turn_records(&project).try_into().unwrap();
+        fs::write(&record, "{").unwrap();
+        assert_ne!(stop("corrupt-record"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 1, "{agent}");
+
+        init("0");
+        fs::write(&record, "{").unwrap();
+        assert_ne!(stop("zero-threshold"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 2, "{agent}");
+
+        start();
+        assert_eq!(read_record(&record)["session"], "session-1");
+        project.write(".ark/config.json", "{");
+        assert_eq!(stop("corrupt-config-short"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 2, "{agent}");
+        start();
+        backdate(&record, 5 * 60);
+        assert_ne!(stop("corrupt-config-long"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 3, "{agent}");
+    }
+}
+
+#[test]
+fn init_preserves_hooks_on_config_failure_and_repairs_corrupt_json() {
+    let project = Project::new();
+    const SETTINGS: &str = ".claude/settings.json";
+    const CONFIG: &str = ".ark/config.json";
+    let original = "{\"hooks\":{}}\n";
+    project.write(SETTINGS, original);
+    fs::create_dir_all(project.path(CONFIG)).unwrap();
+
+    let init = || project.run(&["init", "--agent", "claude", "--min-minutes", "0"], "y\n");
+    assert!(!init().status.success());
+    assert_eq!(project.read(SETTINGS), original);
+
+    fs::remove_dir(project.path(CONFIG)).unwrap();
+    project.write(CONFIG, "{");
+    assert!(stdout(init()).contains("after every turn"));
+    let hooks: Value = serde_json::from_str(&project.read(SETTINGS)).unwrap();
+    assert_eq!(hooks["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        hooks["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+        1
+    );
+    let config: Value = serde_json::from_str(&project.read(CONFIG)).unwrap();
+    assert_eq!(config, json!({"min_minutes": 0}));
+}
+
+#[test]
+fn init_preserves_the_threshold_when_hooks_change_before_approval() {
+    let project = Project::new();
+    const SETTINGS: &str = ".claude/settings.json";
+    const CONFIG: &str = ".ark/config.json";
+    stdout(project.run(&["init", "--agent", "claude"], "y\n"));
+    let config = project.read(CONFIG);
+    let mut settings: Value = serde_json::from_str(&project.read(SETTINGS)).unwrap();
+    settings["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("UserPromptSubmit");
+    project.write(SETTINGS, &settings.to_string());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
+        .args(["init", "--agent", "claude", "--min-minutes", "0"])
+        .current_dir(project.0.path())
+        .env_remove("ARK_LAUNCHER")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut preview = Vec::new();
+    while !preview.ends_with(b"[y/N] ") {
+        assert_ne!(reader.read_until(b' ', &mut preview).unwrap(), 0);
+    }
+    settings["userModifiedWhileWaiting"] = json!(true);
+    let edited = settings.to_string();
+    project.write(SETTINGS, &edited);
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("the file changed or was deleted"));
+    assert_eq!(project.read(SETTINGS), edited);
+    assert_eq!(project.read(CONFIG), config);
+}
+
+#[test]
+fn claude_retrospects_only_turns_that_reach_the_threshold() {
+    let project = Project::new();
+    let root = project.0.path();
+    let installed = stdout(project.run(&["init"], "y\n"));
+    assert!(installed.contains("UserPromptSubmit") && installed.contains("at least 5 minute"));
+    assert!(installed.contains("permission approval"));
+    let config: Value = serde_json::from_str(&project.read(".ark/config.json")).unwrap();
+    assert_eq!(config, json!({"min_minutes": 5}));
+
+    let submit = json!({"cwd": root, "session_id": "session-1", "prompt": "fix it",
+        "hook_event_name": "UserPromptSubmit"})
+    .to_string();
+    let start = || stdout(project.run_in(root, &["hook", "--event", "turn-start"], &submit, true));
+    let stop = |prompt: &str| {
+        stdout(project.run_in(root, &["hook"], &stop_input(root, prompt, false), true))
+    };
+
+    assert_eq!(start(), "");
+    let [record] = turn_records(&project).try_into().unwrap();
+    let started = read_record(&record)["started_at"].as_u64().unwrap();
+    assert!(unix_now().abs_diff(started) < 60);
+    assert_eq!(stop("one-minute"), "");
+    assert_eq!(task_count(&project), 0);
+
+    assert_eq!(start(), "");
+    backdate(&record, 5 * 60);
+    task_id(&stop("five-minutes"));
+    assert_eq!(task_count(&project), 1);
+
+    let other = stop_input(root, "no-record", false).replace("session-1", "session-2");
+    task_id(&stdout(project.run_in(root, &["hook"], &other, true)));
+
+    let every = stdout(project.run(&["init", "--min-minutes", "0"], ""));
+    assert!(every.contains("after every turn"));
+    assert_eq!(
+        project.read(".ark/config.json"),
+        "{\n  \"min_minutes\": 0\n}\n"
+    );
+    assert_eq!(start(), "");
+    task_id(&stop("zero-threshold"));
+    stdout(project.run(&["init"], ""));
+    assert_eq!(
+        project.read(".ark/config.json"),
+        "{\n  \"min_minutes\": 0\n}\n"
+    );
+}
+
+#[test]
+fn reinit_adds_the_turn_start_hook_to_a_stop_only_installation() {
+    let project = Project::new();
+    const SETTINGS: &str = ".claude/settings.json";
+    let executable = Path::new(env!("CARGO_BIN_EXE_ark")).canonicalize().unwrap();
+    let stop = json!({"type": "command", "command": executable, "args": ["hook"],
+        "statusMessage": "ark retrospective"});
+    project.write(
+        SETTINGS,
+        &json!({"hooks": {"Stop": [{"hooks": [stop]}]}}).to_string(),
+    );
+
+    let preview = stdout(project.run(&["init"], "n\n"));
+    assert!(preview.contains("Add this UserPromptSubmit hook") && !preview.contains("Stop hook"));
+    assert!(preview.contains("Kept the existing hooks"));
+    assert!(!project.path(".ark").exists());
+
+    stdout(project.run(&["init"], "y\n"));
+    let installed = project.read(SETTINGS);
+    let settings: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(settings["hooks"]["Stop"], json!([{"hooks": [stop]}]));
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["args"],
+        json!(["hook", "--event", "turn-start"])
+    );
+    stdout(project.run(&["init"], ""));
+    assert_eq!(project.read(SETTINGS), installed);
+}
+
+#[test]
+fn agy_keeps_the_user_turn_start_across_subagent_runs() {
+    let project = Project::new();
+    let root = project.0.path();
+    stdout(project.run(&["init", "--agent", "agy"], "y\n"));
+    let event = |value: Value, args: &[&str]| -> Value {
+        serde_json::from_str(&stdout(project.run(args, &value.to_string()))).unwrap()
+    };
+    let invoke = |conversation: &str, number: u64| {
+        let input = json!({"hookEventName": "PreInvocation", "conversationId": conversation,
+            "rootConversationId": "main", "invocationNum": number, "workspacePaths": [root]});
+        let args = ["hook", "--agent", "agy", "--event", "turn-start"];
+        assert_eq!(event(input, &args), json!({}));
+    };
+    let stop = |conversation: &str, idle: bool| {
+        let input = json!({"hookEventName": "Stop", "conversationId": conversation,
+            "rootConversationId": "main", "workspacePaths": [root], "executionNum": 0,
+            "fullyIdle": idle, "terminationReason": "NO_TOOL_CALL"});
+        event(input, &["hook", "--agent", "agy"])["decision"].clone()
+    };
+
+    invoke("main", 0);
+    let [record] = turn_records(&project).try_into().unwrap();
+    backdate(&record, 10 * 60);
+    let started = read_record(&record)["started_at"].clone();
+    invoke("main", 1);
+    invoke("sub", 0);
+    assert_eq!(stop("main", false), "allow");
+    invoke("sub", 1);
+    invoke("main", 0);
+    invoke("sub", 2);
+    assert_eq!(stop("main", false), "allow");
+    assert_eq!(stop("sub", true), "allow");
+    assert_eq!(turn_records(&project), std::slice::from_ref(&record));
+    assert_eq!(read_record(&record)["started_at"], started);
+    assert_eq!(task_count(&project), 0);
+
+    assert_eq!(stop("main", true), "continue");
+    assert_eq!(read_record(&record)["ended"], true);
+    assert_eq!(task_count(&project), 1);
+
+    invoke("main", 0);
+    let next = read_record(&record);
+    assert_eq!(next["ended"], false);
+    assert!(next["started_at"].as_u64().unwrap() > started.as_u64().unwrap());
+    assert_eq!(stop("main", true), "allow");
+    assert_eq!(task_count(&project), 1);
+}
+
+#[test]
+fn user_hooks_that_mention_ark_hook_are_not_ark_hooks() {
+    let project = Project::new();
+    let root = project.0.path();
+    const HOOKS: &str = ".codex/hooks.json";
+    let user = json!([{"hooks": [
+        {"type": "command", "command": "/x/ark hook pre-commit"},
+        {"type": "command", "command": "/opt/ark hook --agent codex 2>/dev/null || true"},
+    ]}]);
+    project.write(HOOKS, &json!({"hooks": {"PreToolUse": user}}).to_string());
+    stdout(project.run(&["init", "--agent", "codex"], "y\n"));
+    let installed: Value = serde_json::from_str(&project.read(HOOKS)).unwrap();
+    assert_eq!(installed["hooks"]["PreToolUse"], user);
+
+    let submit = json!({"cwd": root, "session_id": "session-1", "turn_id": "turn-1",
+        "hook_event_name": "UserPromptSubmit", "prompt": "next"});
+    let args = ["hook", "--agent", "codex", "--event", "turn-start"];
+    assert_eq!(stdout(project.run(&args, &submit.to_string())), "");
+    let stop = json!({"cwd": root, "session_id": "session-1", "turn_id": "turn-1",
+        "hook_event_name": "Stop", "stop_hook_active": false});
+    let output = stdout(project.run(&["hook", "--agent", "codex"], &stop.to_string()));
+    assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), json!({}));
+}
+
+#[test]
+fn agy_stop_runs_without_the_turn_start_handler() {
+    let project = Project::new();
+    let root = project.0.path();
+    stdout(project.run(&["init", "--agent", "agy"], "y\n"));
+    let mut config: Value = serde_json::from_str(&project.read(".agents/hooks.json")).unwrap();
+    config["ark-retrospective"]["PreInvocation"] = json!([]);
+    project.write(".agents/hooks.json", &config.to_string());
+    let input = json!({"hookEventName": "Stop", "conversationId": "main",
+        "workspacePaths": [root], "executionNum": 0, "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL"});
+    let output = stdout(project.run(&["hook", "--agent", "agy"], &input.to_string()));
+    let output: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["decision"], "continue");
+}
+
+#[test]
+fn a_turn_start_in_the_future_counts_as_long() {
+    let project = Project::new();
+    let root = project.0.path();
+    stdout(project.run(&["init"], "y\n"));
+    let submit = json!({"cwd": root, "session_id": "session-1", "prompt": "fix it",
+        "hook_event_name": "UserPromptSubmit"});
+    stdout(project.run_in(
+        root,
+        &["hook", "--event", "turn-start"],
+        &submit.to_string(),
+        true,
+    ));
+    let [record] = turn_records(&project).try_into().unwrap();
+    let mut turn = read_record(&record);
+    turn["started_at"] = json!(unix_now() + 3600);
+    fs::write(&record, turn.to_string()).unwrap();
+    let stop = stop_input(root, "future", false);
+    task_id(&stdout(project.run_in(root, &["hook"], &stop, true)));
 }

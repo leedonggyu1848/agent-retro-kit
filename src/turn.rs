@@ -29,9 +29,29 @@ struct Turn {
     ended: bool,
 }
 
-/// Saves `minutes` to `.ark/config.json`, or keeps the saved value when it is `None`.
-/// Returns the threshold in effect.
-pub fn save_min_minutes(project: &Project, minutes: Option<u64>) -> Result<u64> {
+pub struct MinMinutesUpdate {
+    state: Directory,
+    minutes: u64,
+    original: Option<Vec<u8>>,
+    contents: Option<String>,
+}
+
+impl MinMinutesUpdate {
+    pub fn minutes(&self) -> u64 {
+        self.minutes
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(contents) = &self.contents {
+            self.state
+                .replace(CONFIG, self.original.as_deref(), contents.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads and prepares the threshold before any hook files are changed.
+pub fn prepare_min_minutes(project: &Project, minutes: Option<u64>) -> Result<MinMinutesUpdate> {
     let state = project.root.create_child(STATE_DIRECTORY)?;
     let existing = state.read(CONFIG)?;
     let mut config: Map<String, Value> = existing
@@ -39,19 +59,19 @@ pub fn save_min_minutes(project: &Project, minutes: Option<u64>) -> Result<u64> 
         .and_then(|snapshot| serde_json::from_slice(&snapshot.contents).ok())
         .unwrap_or_default();
     let saved = config.get(MIN_MINUTES).and_then(Value::as_u64);
-    let minutes = match (minutes, saved) {
-        (Some(minutes), _) => minutes,
-        (None, Some(saved)) => return Ok(saved),
-        (None, None) => DEFAULT_MIN_MINUTES,
+    let minutes = minutes.or(saved).unwrap_or(DEFAULT_MIN_MINUTES);
+    let contents = if saved == Some(minutes) {
+        None
+    } else {
+        config.insert(MIN_MINUTES.to_owned(), json!(minutes));
+        Some(format!("{}\n", serde_json::to_string_pretty(&config)?))
     };
-    if saved == Some(minutes) {
-        return Ok(minutes);
-    }
-    config.insert(MIN_MINUTES.to_owned(), json!(minutes));
-    let contents = format!("{}\n", serde_json::to_string_pretty(&config)?);
-    let original = existing.as_ref().map(|file| file.contents.as_slice());
-    state.replace(CONFIG, original, contents.as_bytes())?;
-    Ok(minutes)
+    Ok(MinMinutesUpdate {
+        state,
+        minutes,
+        original: existing.map(|file| file.contents),
+        contents,
+    })
 }
 
 fn saved_min_minutes(state: &Directory) -> Option<u64> {

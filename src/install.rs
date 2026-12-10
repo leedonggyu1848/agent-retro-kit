@@ -190,8 +190,9 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
         .filter(|(expected, previous)| previous.as_ref() != Some(&expected.handler))
         .collect::<Vec<_>>();
     if changes.is_empty() {
-        let minutes = turn::save_min_minutes(project, min_minutes)?;
-        report_installation(agent, &settings_path, minutes);
+        let threshold = turn::prepare_min_minutes(project, min_minutes)?;
+        threshold.save()?;
+        report_installation(agent, &settings_path, threshold.minutes());
         return Ok(());
     }
     for (expected, previous) in &changes {
@@ -224,10 +225,10 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
     }
 
     let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
-    let minutes = turn::save_min_minutes(project, min_minutes)?;
+    let threshold = turn::prepare_min_minutes(project, min_minutes)?;
     let directory = project.root.create_child(dir_name)?;
-    directory.replace(filename, original, contents.as_bytes())?;
-    report_installation(agent, &settings_path, minutes);
+    directory.replace_then(filename, original, contents.as_bytes(), || threshold.save())?;
+    report_installation(agent, &settings_path, threshold.minutes());
     Ok(())
 }
 

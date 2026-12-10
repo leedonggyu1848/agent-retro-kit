@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::{Seek, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -955,6 +955,46 @@ fn init_preserves_hooks_on_config_failure_and_repairs_corrupt_json() {
     );
     let config: Value = serde_json::from_str(&project.read(CONFIG)).unwrap();
     assert_eq!(config, json!({"min_minutes": 0}));
+}
+
+#[test]
+fn init_preserves_the_threshold_when_hooks_change_before_approval() {
+    let project = Project::new();
+    const SETTINGS: &str = ".claude/settings.json";
+    const CONFIG: &str = ".ark/config.json";
+    stdout(project.run(&["init", "--agent", "claude"], "y\n"));
+    let config = project.read(CONFIG);
+    let mut settings: Value = serde_json::from_str(&project.read(SETTINGS)).unwrap();
+    settings["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("UserPromptSubmit");
+    project.write(SETTINGS, &settings.to_string());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
+        .args(["init", "--agent", "claude", "--min-minutes", "0"])
+        .current_dir(project.0.path())
+        .env_remove("ARK_LAUNCHER")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut preview = Vec::new();
+    while !preview.ends_with(b"[y/N] ") {
+        assert_ne!(reader.read_until(b' ', &mut preview).unwrap(), 0);
+    }
+    settings["userModifiedWhileWaiting"] = json!(true);
+    let edited = settings.to_string();
+    project.write(SETTINGS, &edited);
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("the file changed or was deleted"));
+    assert_eq!(project.read(SETTINGS), edited);
+    assert_eq!(project.read(CONFIG), config);
 }
 
 #[test]

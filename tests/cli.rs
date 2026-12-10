@@ -2044,6 +2044,29 @@ fn rebase_conflict_leaves_target_and_proposal_byte_identical() {
 }
 
 #[test]
+fn rebase_refuses_a_proposal_already_in_the_target() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Build.\n\nTest.\n");
+    let id = project.task("already-in-target");
+    project.proposal(
+        &id,
+        "AGENTS.md",
+        "Build.\n\nTest locally.\n",
+        "Test locally",
+    );
+    let current = "Build locally.\n\nTest locally.\n";
+    project.write("AGENTS.md", current);
+    let path = project.path(&format!(".ark/proposals/{id}/proposal.json"));
+    let before = fs::read(&path).unwrap();
+
+    let error = stderr(project.run(&["rebase", &id], ""));
+    assert!(error.contains(&format!("ark reject {id}")), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(project.read("AGENTS.md"), current);
+    assert!(stdout(project.run(&["show", &id], "")).contains("[pending]"));
+}
+
+#[test]
 fn rebase_preserves_an_edit_and_leaves_the_other_proposal_pending() {
     let project = Project::new();
     project.write("AGENTS.md", "Build.\n\nTest.\n");

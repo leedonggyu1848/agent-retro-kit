@@ -561,6 +561,11 @@ impl Store {
             "{} changed during rebase. Try again.",
             path.display()
         );
+        ensure!(
+            contents != current,
+            "the rebased proposal matches {}. Run `ark reject {id}` to dismiss it.",
+            path.display()
+        );
         let State::Submitted { change, .. } = &mut record.proposal.state else {
             unreachable!("pending proposals are submitted");
         };

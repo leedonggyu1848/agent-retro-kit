@@ -88,5 +88,5 @@ jobs:
               npm publish "$1" --access public
             fi
           }
-          for package in dist/leedonggyu1848-agent-retro-kit-[a-z]*.tgz; do publish "$package"; done
-          publish dist/leedonggyu1848-agent-retro-kit-[0-9]*.tgz
+          for package in ./dist/leedonggyu1848-agent-retro-kit-[a-z]*.tgz; do publish "$package"; done
+          publish ./dist/leedonggyu1848-agent-retro-kit-[0-9]*.tgz

@@ -1256,6 +1256,8 @@ fn proposal_commands_print_the_exact_review_text() {
 
 struct Ui {
     child: std::process::Child,
+    // Keep the pipe open so later output from `ark ui` cannot fail with EPIPE.
+    _stdout: BufReader<std::process::ChildStdout>,
     port: u16,
     token: String,
 }
@@ -1270,10 +1272,9 @@ impl Ui {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        stdout.read_line(&mut line).unwrap();
         let url = line.split_whitespace().last().unwrap();
         let (address, token) = url
             .strip_prefix("http://127.0.0.1:")
@@ -1284,6 +1285,7 @@ impl Ui {
             child,
             port: address.parse().unwrap(),
             token: token.to_owned(),
+            _stdout: stdout,
         }
     }
 

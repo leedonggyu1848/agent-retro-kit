@@ -1323,6 +1323,7 @@ impl Drop for Ui {
 fn ui_serves_pending_proposals_only_to_its_own_page() {
     let project = Project::new();
     project.write("AGENTS.md", "Run checks.\n");
+    stdout(project.run(&["init"], "y\n"));
     let ui = Ui::start(&project);
     let token = || ("X-Ark-Token", ui.token.clone());
 
@@ -1361,4 +1362,105 @@ fn ui_serves_pending_proposals_only_to_its_own_page() {
     assert_eq!(ui.api(&[token(), rebound]).0, 403);
     let own_origin = ("Origin", format!("http://127.0.0.1:{}", ui.port));
     assert_eq!(ui.api(&[token(), own_origin]).0, 200);
+}
+
+#[test]
+fn ui_lists_project_skills_and_reports_frontmatter_errors() {
+    let project = Project::new();
+    stdout(project.run(&["init"], "y\n"));
+    let ui = Ui::start(&project);
+    let get_skills = || {
+        let (status, body) = ui.get("/api/skills", &[("X-Ark-Token", ui.token.clone())]);
+        assert_eq!(status, 200);
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    assert_eq!(get_skills(), json!({ "skills": [] }));
+
+    let script_like_body = "# Review\r\n\r\n<script>example</script>\r\n";
+    project.write(
+        ".agents/skills/review/SKILL.md",
+        &format!(
+            "\u{feff}---\r\nname: review\r\ndescription: \"Review code: check tests.\"\r\n---\r\n{script_like_body}"
+        ),
+    );
+    project.write(
+        ".claude/skills/review/SKILL.md",
+        "---\nname: 'old-review'\ndescription: 'Review a teammate''s code.'\n---\nLegacy notes.\n",
+    );
+    project.write(".agents/skills/missing/SKILL.md", "# Missing frontmatter\n");
+    project.write(
+        ".agents/skills/malformed/SKILL.md",
+        "---\nname broken\ndescription: Test.\n---\n# Still readable\n",
+    );
+    project.write(
+        ".agents/skills/unclosed/SKILL.md",
+        "---\nname: unclosed\ndescription: Closing delimiter missing.\n",
+    );
+    project.write(".agents/skills/ignore/notes.md", "Not a skill.\n");
+
+    let external = Project::new();
+    external.write("SKILL.md", "External contents.\n");
+    symlink(external.0.path(), project.path(".agents/skills/link")).unwrap();
+
+    let data = get_skills();
+    let skills = data["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 5);
+    assert_eq!(skills[0]["path"], ".agents/skills/malformed/SKILL.md");
+    assert_eq!(
+        skills[0]["error"],
+        "Expected key: value on frontmatter line 2"
+    );
+    assert_eq!(skills[0]["body"], "# Still readable\n");
+    assert_eq!(skills[1]["path"], ".agents/skills/missing/SKILL.md");
+    assert_eq!(skills[1]["error"], "Missing frontmatter");
+    assert_eq!(skills[1]["body"], "# Missing frontmatter\n");
+    assert_eq!(
+        skills[2],
+        json!({
+            "path": ".agents/skills/review/SKILL.md",
+            "name": "review",
+            "description": "Review code: check tests.",
+            "body": script_like_body,
+            "error": null,
+        })
+    );
+    assert_eq!(skills[3]["path"], ".agents/skills/unclosed/SKILL.md");
+    assert_eq!(skills[3]["error"], "Frontmatter has no closing ---");
+    assert_eq!(
+        skills[4],
+        json!({
+            "path": ".claude/skills/review/SKILL.md",
+            "name": "old-review",
+            "description": "Review a teammate's code.",
+            "body": "Legacy notes.\n",
+            "error": null,
+        })
+    );
+}
+
+#[test]
+fn ui_protects_the_skill_api_and_checks_the_project_root() {
+    let project = Project::new();
+    stdout(project.run(&["init"], "y\n"));
+    let ui = Ui::start(&project);
+    let token = || ("X-Ark-Token", ui.token.clone());
+    let get_skills = |headers: &[(&str, String)]| ui.get("/api/skills", headers).0;
+    assert_eq!(get_skills(&[]), 403);
+    assert_eq!(get_skills(&[("X-Ark-Token", "wrong".to_owned())]), 403);
+    let other_origin = ("Origin", "http://other.example".to_owned());
+    assert_eq!(get_skills(&[token(), other_origin]), 403);
+    let other_host = ("Host", format!("other.example:{}", ui.port));
+    assert_eq!(get_skills(&[token(), other_host]), 403);
+    let own_origin = ("Origin", format!("http://127.0.0.1:{}", ui.port));
+    assert_eq!(get_skills(&[token(), own_origin]), 200);
+
+    let subdir = project.path("src");
+    fs::create_dir(&subdir).unwrap();
+    // The occupied port guarantees startup fails even if the directory check regresses.
+    let error = stderr(project.run_in(&subdir, &["ui", "--port", &ui.port.to_string()], "", false));
+    assert!(
+        error.contains("Run ark ui from the project root"),
+        "{error}"
+    );
+    assert!(!subdir.join(".ark").exists());
 }

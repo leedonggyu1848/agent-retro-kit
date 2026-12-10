@@ -30,3 +30,35 @@ td:first-child {
 .hint {
   color: #888;
 }
+
+.skills {
+  margin-top: 2rem;
+  overflow-wrap: anywhere;
+}
+
+.skills ul {
+  padding: 0;
+  list-style: none;
+}
+
+.skills li {
+  border-bottom: 1px solid #8884;
+}
+
+.skills summary {
+  padding: 0.75rem 0.5rem;
+  cursor: pointer;
+}
+
+.skills summary code,
+.skills summary span {
+  display: block;
+  margin: 0.25rem 0 0 1.1rem;
+}
+
+.skills pre {
+  margin: 0 0 0.75rem 1.6rem;
+  padding: 0.75rem;
+  background: #8882;
+  white-space: pre-wrap;
+}

@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -188,6 +188,7 @@ impl Directory {
             expected,
             contents,
             &replacement_name(Uuid::new_v4()),
+            None,
             after_publish,
             |_| {},
         )
@@ -259,10 +260,27 @@ impl Directory {
             expected,
             contents,
             &replacement_name(operation),
+            None,
             || Ok(()),
             |_| {},
         )
         .with_context(|| format!("update {}", self.path.join(name).display()))
+    }
+
+    /// Creates `name` with `contents`, readable by everyone like a file a person would add, and
+    /// fails without writing when `name` already exists. A crash leaves the staged file under
+    /// the name that [`Directory::ensure_no_recovery`] reports for `operation`.
+    pub fn create_tracked(&self, name: &str, contents: &[u8], operation: Uuid) -> Result<()> {
+        self.replace_file(
+            OsStr::new(name),
+            None,
+            contents,
+            &replacement_name(operation),
+            Some(0o644),
+            || Ok(()),
+            |_| {},
+        )
+        .with_context(|| format!("create {}", self.path.join(name).display()))
     }
 
     pub fn ensure_no_recovery(&self, operation: Uuid) -> Result<()> {
@@ -278,12 +296,15 @@ impl Directory {
         }
     }
 
+    // The test hooks and the mode for a new file keep this one private routine shared.
+    #[allow(clippy::too_many_arguments)]
     fn replace_file(
         &self,
         name: &OsStr,
         expected: Option<&[u8]>,
         contents: &[u8],
         temporary: &str,
+        new_mode: Option<u32>,
         after_publish: impl FnOnce() -> Result<()>,
         mut before_rename: impl FnMut(RenameStep),
     ) -> Result<()> {
@@ -305,8 +326,10 @@ impl Directory {
                 current_contents == expected,
                 "the file changed or was deleted"
             );
-            if let Some(current) = &current {
-                file.set_permissions(current.metadata.permissions())?;
+            match (&current, new_mode) {
+                (Some(current), _) => file.set_permissions(current.metadata.permissions())?,
+                (None, Some(mode)) => file.set_permissions(Permissions::from_mode(mode))?,
+                (None, None) => {}
             }
             file.sync_all()?;
 
@@ -526,6 +549,7 @@ mod tests {
                 Some(b"basis"),
                 b"proposal",
                 "staged",
+                None,
                 || Ok(()),
                 |step| {
                     if step == RenameStep::Publish {
@@ -550,6 +574,7 @@ mod tests {
                 None,
                 b"proposal",
                 "staged",
+                None,
                 || Ok(()),
                 |_| editor_save(root, b"user edit"),
             )
@@ -573,6 +598,7 @@ mod tests {
                 Some(b"basis"),
                 b"proposal",
                 &staged,
+                None,
                 || Ok(()),
                 |step| {
                     let contents: &[u8] = match step {
@@ -606,6 +632,7 @@ mod tests {
                 Some(b"basis"),
                 b"proposal",
                 "staged",
+                None,
                 || Ok(()),
                 |step| {
                     if step == RenameStep::Publish {

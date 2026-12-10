@@ -4,11 +4,12 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustix::fs::{Mode, OFlags, open};
 
 use crate::diagnostics;
 use crate::files::{Directory, Snapshot};
+use crate::frontmatter::{self, Field, FrontmatterError};
 use crate::install::{Agent, is_configured};
 
 /// Configuration directory that holds skill subdirectories.
@@ -430,51 +431,35 @@ pub fn is_skill_name(name: &str) -> bool {
 /// Checks that the contents proposed for a new skill start with frontmatter whose `name`
 /// matches the skill directory and whose `description` has text.
 pub fn check_new_skill(name: &str, contents: &str) -> Result<()> {
-    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    let mut lines = contents.lines();
+    let (metadata, _) = frontmatter::parse(contents).map_err(|error| match error {
+        FrontmatterError::MissingOpening => {
+            anyhow!("a new skill must start with --- frontmatter that has name and description")
+        }
+        FrontmatterError::MissingClosing => {
+            anyhow!("the frontmatter of a new skill needs a closing ---")
+        }
+        FrontmatterError::InvalidLine { line } => anyhow!(
+            "the frontmatter of a new skill has an invalid line {line}: expected `key: value`"
+        ),
+        FrontmatterError::DuplicateField(field) => {
+            anyhow!("the frontmatter of a new skill cannot repeat `{field}`")
+        }
+        FrontmatterError::MissingField(Field::Name) => {
+            anyhow!("the frontmatter of a new skill needs `name: {name}`, matching its directory")
+        }
+        FrontmatterError::InvalidValue(Field::Name) => anyhow!(
+            "the frontmatter of a new skill needs `name: {name}` as a non-empty single-line value, matching its directory"
+        ),
+        FrontmatterError::MissingField(Field::Description) => {
+            anyhow!("the frontmatter of a new skill needs a description of when to use it")
+        }
+        FrontmatterError::InvalidValue(Field::Description) => anyhow!(
+            "the frontmatter of a new skill needs a description of when to use it as a non-empty single-line value"
+        ),
+    })?;
     ensure!(
-        lines.next().is_some_and(|line| line.trim_end() == "---"),
-        "a new skill must start with --- frontmatter that has name and description"
-    );
-    let mut fields = (None, None);
-    let mut closed = false;
-    for line in lines {
-        if line.trim_end() == "---" {
-            closed = true;
-            break;
-        }
-        // Only top-level `key: value` lines count. Nested values belong to other keys.
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .or_else(|| {
-                value
-                    .strip_prefix('\'')
-                    .and_then(|value| value.strip_suffix('\''))
-            })
-            .unwrap_or(value)
-            .trim();
-        match key.trim_end() {
-            "name" => fields.0 = Some(value),
-            "description" => fields.1 = Some(value),
-            _ => {}
-        }
-    }
-    ensure!(closed, "the frontmatter of a new skill needs a closing ---");
-    ensure!(
-        fields.0 == Some(name),
+        metadata.name == name,
         "the frontmatter of a new skill needs `name: {name}`, matching its directory"
-    );
-    ensure!(
-        fields.1.is_some_and(|description| !description.is_empty()),
-        "the frontmatter of a new skill needs a description of when to use it"
     );
     Ok(())
 }
@@ -528,6 +513,77 @@ mod tests {
             assert_eq!(is_skill_name(name), valid, "{name}");
         }
         assert!(is_skill_name(&"a".repeat(64)) && !is_skill_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn check_new_skill_shares_ui_parsing_and_reports_meaningful_diagnostics() {
+        for valid in [
+            "\u{feff}---\r\nname: review\r\ndescription: \"Review: check tests.\"\r\n---\r\nBody\r\n",
+            "---\nname: 'review'\ndescription: 'Review a teammate''s code.'\n---\n",
+            "---\n  name: review\n  description: Use it.\n---\n",
+            "---\nname: review # comment\ndescription: Use it. # comment\n---\n",
+        ] {
+            assert!(check_new_skill("review", valid).is_ok(), "{valid}");
+        }
+
+        for (input, expected) in [
+            (
+                "name: review\ndescription: Use it.\n",
+                "must start with --- frontmatter",
+            ),
+            (
+                "---\nname: review\ndescription: Use it.\n",
+                "needs a closing ---",
+            ),
+            (
+                "---\nname broken\ndescription: Use it.\n---\n",
+                "invalid line 2: expected `key: value`",
+            ),
+            (
+                "---\nname: wrong\nname: review\ndescription: Use it.\n---\n",
+                "cannot repeat `name`",
+            ),
+            (
+                "---\nname: review\ndescription: First.\ndescription: Second.\n---\n",
+                "cannot repeat `description`",
+            ),
+            (
+                "---\nname: \" review \"\ndescription: Use it.\n---\n",
+                "needs `name: review`, matching its directory",
+            ),
+            (
+                "---\nname: \"unclosed\ndescription: Use it.\n---\n",
+                "needs `name: review` as a non-empty single-line value",
+            ),
+            (
+                "---\nmetadata:\n  name: review\ndescription: Use it.\n---\n",
+                "needs `name: review`, matching its directory",
+            ),
+            (
+                "---\nname: review\n---\n",
+                "needs a description of when to use it",
+            ),
+            (
+                "---\nname: review\ndescription: >\n---\n",
+                "needs a description of when to use it as a non-empty single-line value",
+            ),
+            (
+                "---\nname: review\ndescription: \"unclosed\n---\n",
+                "needs a description of when to use it as a non-empty single-line value",
+            ),
+            (
+                "---\nname: review\ndescription: Use when: reviewing\n---\n",
+                "needs a description of when to use it as a non-empty single-line value",
+            ),
+        ] {
+            let error = check_new_skill("review", input)
+                .expect_err(input)
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected `{expected}` in `{error}` for:\n{input}"
+            );
+        }
     }
 
     #[test]

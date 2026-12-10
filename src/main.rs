@@ -2,6 +2,7 @@ mod diagnostics;
 mod doctor;
 mod edit;
 mod files;
+mod frontmatter;
 mod hook;
 mod install;
 mod project;

@@ -3209,3 +3209,128 @@ fn an_interrupted_new_skill_merge_completes_or_creates_the_file() {
     stdout(project.run(&["reject", &recovered], ""));
     assert!(!project.path(".agents/skills/recovered/SKILL.md").exists());
 }
+
+#[test]
+fn submitted_new_skill_with_bom_and_crlf_renders_in_ui_and_protects_pending_state() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(
+        ".claude/skills/review/SKILL.md",
+        "---\nname: 'old-review'\ndescription: 'Legacy skill for teammate''s code.'\n---\nLegacy body.\n",
+    );
+    project.write(
+        ".agents/skills/duplicate/SKILL.md",
+        "---\nname: duplicate\nname: other\ndescription: Duplicate name.\n---\nStill readable.\n",
+    );
+
+    // Keep an unrelated pending proposal alongside the new-skill workflow.
+    let existing = project.task("existing-agents");
+    project.proposal(&existing, "AGENTS.md", "Run cargo test.\n", "Update AGENTS");
+    let existing_record = project.path(&format!(".ark/proposals/{existing}/proposal.json"));
+    let existing_before = fs::read(&existing_record).unwrap();
+
+    let id = project.task("bom-skill");
+    let skill_path = ".agents/skills/bom-check/SKILL.md";
+    let copy = project.draft(&id, skill_path);
+
+    // Invalid frontmatter cases that old check_new_skill accepted are now rejected before submit.
+    for (invalid, expected) in [
+        (
+            "---\nname: wrong\nname: bom-check\ndescription: Use it.\n---\n",
+            "cannot repeat `name`",
+        ),
+        (
+            "---\nname: bom-check\ndescription: First.\ndescription: Second.\n---\n",
+            "cannot repeat `description`",
+        ),
+        (
+            "---\nname: bom-check\nbroken line\ndescription: Use it.\n---\n",
+            "invalid line 3",
+        ),
+        (
+            "---\nname: bom-check\ndescription: \"unclosed\n---\n",
+            "needs a description",
+        ),
+        (
+            "---\nname: \" bom-check \"\ndescription: Use it.\n---\n",
+            "needs `name: bom-check`",
+        ),
+    ] {
+        fs::write(&copy, invalid).unwrap();
+        let error = stderr(project.run(&["submit", &id, "--title", "BOM", "--reason", "R"], ""));
+        assert!(
+            error.contains(expected),
+            "expected `{expected}` in `{error}` for:\n{invalid}"
+        );
+    }
+    assert!(!project.path(skill_path).exists());
+    assert_eq!(fs::read(&existing_record).unwrap(), existing_before);
+
+    // Submit a valid BOM + CRLF skill with quotes and nested metadata.
+    let crlf_body = "# BOM Check\r\n\r\nVerify CRLF body stays intact.\r\n";
+    let valid_skill = format!(
+        "\u{feff}---\r\nmetadata:\r\n  name: ignored\r\nname: \"bom-check\"\r\ndescription: 'Check a teammate''s BOM: CRLF.'\r\n---\r\n{crlf_body}"
+    );
+    fs::write(&copy, &valid_skill).unwrap();
+    assert!(
+        project
+            .submit(&id, "Create BOM check skill")
+            .contains("pending review")
+    );
+    let skill_record = project.path(&format!(".ark/proposals/{id}/proposal.json"));
+    let skill_before = fs::read(&skill_record).unwrap();
+
+    // A rejected edit on the pending new-skill proposal leaves both pending proposals intact.
+    let edit_error = stderr(project.edit(
+        &id,
+        "printf '%s' '---\nname: bom-check\ndescription: A.\ndescription: B.\n---\n' > \"$1\"",
+        &[],
+    ));
+    assert!(
+        edit_error.contains("cannot repeat `description`"),
+        "{edit_error}"
+    );
+    assert_eq!(fs::read(&skill_record).unwrap(), skill_before);
+    assert_eq!(fs::read(&existing_record).unwrap(), existing_before);
+
+    // Merge only the new-skill proposal; the unrelated proposal remains pending.
+    stdout(project.run(&["merge", &id], ""));
+    assert_eq!(project.read(skill_path), valid_skill);
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+    assert_eq!(fs::read(&existing_record).unwrap(), existing_before);
+    assert!(stdout(project.run(&["list"], "")).contains(&existing));
+
+    // UI reads the newly merged skill, the legacy .claude skill, and the broken skill's body + error.
+    let skills = Ui::start(&project).skills();
+    assert_eq!(skills.len(), 3, "{skills:?}");
+    assert_eq!(
+        skills[0],
+        json!({
+            "path": skill_path,
+            "name": "bom-check",
+            "description": "Check a teammate's BOM: CRLF.",
+            "body": crlf_body,
+            "error": null,
+        })
+    );
+    assert_eq!(
+        skills[1],
+        json!({
+            "path": ".agents/skills/duplicate/SKILL.md",
+            "name": null,
+            "description": null,
+            "body": "Still readable.\n",
+            "error": "Duplicate frontmatter field name",
+        })
+    );
+    assert_eq!(
+        skills[2],
+        json!({
+            "path": ".claude/skills/review/SKILL.md",
+            "name": "old-review",
+            "description": "Legacy skill for teammate's code.",
+            "body": "Legacy body.\n",
+            "error": null,
+        })
+    );
+}

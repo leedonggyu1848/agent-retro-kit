@@ -305,16 +305,11 @@ fn report_uninstalled_cli(out: &mut impl Write, name: &str, version: &CliVersion
     match version {
         CliVersion::Detected(text) => writeln!(out, "    cli: {text}")?,
         CliVersion::NotFound => writeln!(out, "    cli: not found")?,
-        CliVersion::Failed(reason) => {
-            finding(out, name, format_args!("    cli: unavailable ({reason})"))?
-        }
-        CliVersion::TimedOut(timeout) => finding(
+        CliVersion::Failed(reason) => writeln!(out, "    cli: unavailable ({reason})")?,
+        CliVersion::TimedOut(timeout) => writeln!(
             out,
-            name,
-            format_args!(
-                "    cli: unavailable (`{name} --version` timed out after {}s)",
-                timeout.as_secs()
-            ),
+            "    cli: unavailable (`{name} --version` timed out after {}s)",
+            timeout.as_secs()
         )?,
     }
     Ok(())

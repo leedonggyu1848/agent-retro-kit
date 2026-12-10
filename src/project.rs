@@ -77,6 +77,11 @@ impl Project {
         Self::target_parts(path, false).map(|_| ())
     }
 
+    /// Whether `path` names an instruction file, including the legacy paths.
+    pub fn is_target_path(path: &Path) -> bool {
+        Self::target_parts(path, true).is_ok()
+    }
+
     pub fn target(&self, path: &Path) -> Result<(Directory, &'static str)> {
         self.open_target(path, false)
     }

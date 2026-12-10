@@ -496,7 +496,7 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
     Ok(())
 }
 
-fn approved(prompt: &str) -> Result<bool> {
+pub fn approved(prompt: &str) -> Result<bool> {
     print!("{prompt} [y/N] ");
     io::stdout().flush()?;
     let mut answer = String::new();

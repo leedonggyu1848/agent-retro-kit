@@ -46,6 +46,18 @@ ark init --min-minutes 10
 
 `ark` 설치 경로가 바뀌면 해당 에이전트의 설치 명령을 다시 실행합니다. 이전 경로와 새 경로를 확인하고 갱신을 승인합니다. Codex에서는 변경된 hook도 검토합니다. Stop hook만 있는 기존 설치에서 다시 `init`하면 턴 시작 hook만 추가되고 Stop hook은 그대로 남습니다.
 
+### 자동 회고 끄기
+
+`ark init`을 실행한 프로젝트 디렉터리에서 설치에 사용한 에이전트로 제거 명령을 실행합니다.
+
+| 에이전트 | 제거 명령 |
+| --- | --- |
+| Claude Code | `ark uninstall` 또는 `ark uninstall --agent claude` |
+| Codex CLI | `ark uninstall --agent codex` |
+| Antigravity CLI | `ark uninstall --agent agy` |
+
+표시된 hook을 확인하고 `y`를 입력합니다. 제거가 완료되었다는 메시지가 나오면 에이전트의 설정에서 ark hook이 사라졌는지 확인합니다. Stop hook만 있는 기존 설치도 제거할 수 있습니다. 다른 hook과 설정, `.ark/`의 회고 기록과 설정은 유지됩니다. 생성 기록이 없는 이전 설치에서는 기존 빈 설정 객체와 배열이 남을 수 있습니다.
+
 ## 다른 에이전트에서 회고 시작하기
 
 작업을 마친 에이전트에 다음 지시를 전달합니다. 매 작업에 적용하려면 해당 에이전트가 읽는 프로젝트 지침에 추가합니다.

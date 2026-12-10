@@ -999,6 +999,45 @@ fn init_preserves_the_threshold_when_hooks_change_before_approval() {
 }
 
 #[test]
+fn uninstall_preserves_edits_made_during_approval() {
+    const SETTINGS: &str = ".claude/settings.json";
+    for existing in [false, true] {
+        let project = Project::new();
+        if existing {
+            project.write(SETTINGS, r#"{"hooks":{}}"#);
+        }
+        stdout(project.run(&["init"], "y\n"));
+        let ownership = ".ark/claude-hook-installation.json";
+        let saved_ownership = project.read(ownership);
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
+            .arg("uninstall")
+            .current_dir(project.0.path())
+            .env_remove("ARK_LAUNCHER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut preview = Vec::new();
+        while !preview.ends_with(b"[y/N] ") {
+            assert_ne!(reader.read_until(b' ', &mut preview).unwrap(), 0);
+        }
+        let mut settings: Value = serde_json::from_str(&project.read(SETTINGS)).unwrap();
+        settings["userModifiedWhileWaiting"] = json!(true);
+        let edited = settings.to_string();
+        project.write(SETTINGS, &edited);
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("changed or was deleted"));
+        assert_eq!(project.read(SETTINGS), edited);
+        assert_eq!(project.read(ownership), saved_ownership);
+    }
+}
+
+#[test]
 fn claude_retrospects_only_turns_that_reach_the_threshold() {
     let project = Project::new();
     let root = project.0.path();

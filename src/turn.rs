@@ -34,13 +34,11 @@ struct Turn {
 pub fn save_min_minutes(project: &Project, minutes: Option<u64>) -> Result<u64> {
     let state = project.root.create_child(STATE_DIRECTORY)?;
     let existing = state.read(CONFIG)?;
-    let path = state.path().join(CONFIG);
-    let mut config: Map<String, Value> = match &existing {
-        Some(snapshot) => serde_json::from_slice(&snapshot.contents)
-            .with_context(|| format!("parse {} as a JSON object", path.display()))?,
-        None => Map::new(),
-    };
-    let saved = parse_min_minutes(&config, &path)?;
+    let mut config: Map<String, Value> = existing
+        .as_ref()
+        .and_then(|snapshot| serde_json::from_slice(&snapshot.contents).ok())
+        .unwrap_or_default();
+    let saved = config.get(MIN_MINUTES).and_then(Value::as_u64);
     let minutes = match (minutes, saved) {
         (Some(minutes), _) => minutes,
         (None, Some(saved)) => return Ok(saved),
@@ -56,31 +54,10 @@ pub fn save_min_minutes(project: &Project, minutes: Option<u64>) -> Result<u64> 
     Ok(minutes)
 }
 
-fn parse_min_minutes(config: &Map<String, Value>, path: &std::path::Path) -> Result<Option<u64>> {
-    config
-        .get(MIN_MINUTES)
-        .map(|value| {
-            value.as_u64().with_context(|| {
-                format!(
-                    "{}: {MIN_MINUTES} must be a non-negative integer",
-                    path.display()
-                )
-            })
-        })
-        .transpose()
-}
-
-fn min_minutes(state: Option<&Directory>) -> Result<u64> {
-    let Some(state) = state else {
-        return Ok(DEFAULT_MIN_MINUTES);
-    };
-    let Some(snapshot) = state.read(CONFIG)? else {
-        return Ok(DEFAULT_MIN_MINUTES);
-    };
-    let path = state.path().join(CONFIG);
-    let config: Map<String, Value> = serde_json::from_slice(&snapshot.contents)
-        .with_context(|| format!("parse {} as a JSON object", path.display()))?;
-    Ok(parse_min_minutes(&config, &path)?.unwrap_or(DEFAULT_MIN_MINUTES))
+fn saved_min_minutes(state: &Directory) -> Option<u64> {
+    let snapshot = state.read(CONFIG).ok()??;
+    let config: Map<String, Value> = serde_json::from_slice(&snapshot.contents).ok()?;
+    config.get(MIN_MINUTES)?.as_u64()
 }
 
 /// Returns a file name for the session that is safe for any session ID.
@@ -104,13 +81,10 @@ fn existing_turns(project: &Project) -> Result<Option<Directory>> {
     state.child(TURN_DIRECTORY, false)
 }
 
-fn read_turn(turns: &Directory, name: &str) -> Result<Option<(Vec<u8>, Turn)>> {
-    let Some(snapshot) = turns.read(name)? else {
-        return Ok(None);
-    };
-    let turn = serde_json::from_slice(&snapshot.contents)
-        .with_context(|| format!("parse {}", turns.path().join(name).display()))?;
-    Ok(Some((snapshot.contents, turn)))
+fn read_turn(turns: &Directory, name: &str) -> Option<(Vec<u8>, Turn)> {
+    let snapshot = turns.read(name).ok()??;
+    let turn = serde_json::from_slice(&snapshot.contents).ok()?;
+    Some((snapshot.contents, turn))
 }
 
 /// Records that a turn started now. With `after_end`, an existing record is kept
@@ -139,14 +113,14 @@ pub fn start(project: &Project, agent: Agent, session: &str, after_end: bool) ->
     turns.replace(&name, original, &serde_json::to_vec(&turn)?)
 }
 
-/// Marks the session's recorded turn as ended. Does nothing without a record.
+/// Marks the session's recorded turn as ended if the record can be read.
 pub fn end(project: &Project, agent: Agent, session: &str) -> Result<()> {
     let Some(turns) = existing_turns(project)? else {
         return Ok(());
     };
     let _lock = turns.lock()?;
     let name = record_name(agent, session);
-    let Some((original, mut turn)) = read_turn(&turns, &name)? else {
+    let Some((original, mut turn)) = read_turn(&turns, &name) else {
         return Ok(());
     };
     if turn.ended {
@@ -157,17 +131,20 @@ pub fn end(project: &Project, agent: Agent, session: &str) -> Result<()> {
 }
 
 /// Reports whether the session's turn took at least the saved threshold.
-/// Without a usable start record (missing or in the future) the turn counts as long.
+/// Without a usable start record the turn counts as long.
 pub fn long_enough(project: &Project, agent: Agent, session: &str) -> Result<bool> {
     let state = project.root.child(STATE_DIRECTORY, false)?;
-    let minutes = min_minutes(state.as_ref())?;
+    let minutes = state
+        .as_ref()
+        .and_then(saved_min_minutes)
+        .unwrap_or(DEFAULT_MIN_MINUTES);
     if minutes == 0 {
         return Ok(true);
     }
     let Some(turns) = existing_turns(project)? else {
         return Ok(true);
     };
-    let Some((_, turn)) = read_turn(&turns, &record_name(agent, session))? else {
+    let Some((_, turn)) = read_turn(&turns, &record_name(agent, session)) else {
         return Ok(true);
     };
     let now = now()?;

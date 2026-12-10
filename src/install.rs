@@ -190,7 +190,9 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
         .filter(|(expected, previous)| previous.as_ref() != Some(&expected.handler))
         .collect::<Vec<_>>();
     if changes.is_empty() {
-        return finish(project, agent, &settings_path, min_minutes);
+        let minutes = turn::save_min_minutes(project, min_minutes)?;
+        report_installation(agent, &settings_path, minutes);
+        return Ok(());
     }
     for (expected, previous) in &changes {
         let event = expected.event;
@@ -222,13 +224,14 @@ pub fn install(project: &Project, agent: Agent, min_minutes: Option<u64>) -> Res
     }
 
     let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);
+    let minutes = turn::save_min_minutes(project, min_minutes)?;
     let directory = project.root.create_child(dir_name)?;
     directory.replace(filename, original, contents.as_bytes())?;
-    finish(project, agent, &settings_path, min_minutes)
+    report_installation(agent, &settings_path, minutes);
+    Ok(())
 }
 
-fn finish(project: &Project, agent: Agent, path: &Path, min_minutes: Option<u64>) -> Result<()> {
-    let minutes = turn::save_min_minutes(project, min_minutes)?;
+fn report_installation(agent: Agent, path: &Path, minutes: u64) {
     match agent {
         Agent::Claude => println!("Retrospectives are active in {}.", path.display()),
         Agent::Codex => println!(
@@ -248,7 +251,6 @@ fn finish(project: &Project, agent: Agent, path: &Path, min_minutes: Option<u64>
              measured from the prompt to the end of the turn, including time spent waiting for permission approval."
         );
     }
-    Ok(())
 }
 
 fn prepare_grouped(

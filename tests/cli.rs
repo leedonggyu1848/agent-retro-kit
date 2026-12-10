@@ -870,6 +870,94 @@ fn task_count(project: &Project) -> usize {
 }
 
 #[test]
+fn hooks_recover_from_corrupt_turn_state_for_each_agent() {
+    for (agent, skip_output) in [
+        ("claude", ""),
+        ("codex", "{}\n"),
+        ("agy", "{\"decision\":\"allow\"}\n"),
+    ] {
+        let project = Project::new();
+        let root = project.0.path();
+        let init = |minutes: &str| {
+            stdout(project.run(&["init", "--agent", agent, "--min-minutes", minutes], "y\n"))
+        };
+        let submit = if agent == "agy" {
+            json!({"workspacePaths": [root], "conversationId": "session-1", "invocationNum": 0})
+        } else {
+            json!({"cwd": root, "session_id": "session-1"})
+        };
+        let start = || {
+            stdout(project.run(
+                &["hook", "--agent", agent, "--event", "turn-start"],
+                &submit.to_string(),
+            ))
+        };
+        let stop = |turn: &str| {
+            let input = match agent {
+                "agy" => json!({"workspacePaths": [root], "conversationId": "session-1",
+                    "fullyIdle": true, "executionNum": 0, "terminationReason": "NO_TOOL_CALL"}),
+                "codex" => json!({"cwd": root, "session_id": "session-1",
+                    "turn_id": turn, "stop_hook_active": false}),
+                _ => {
+                    return stdout(
+                        project.run(&["hook", "--agent", agent], &stop_input(root, turn, false)),
+                    );
+                }
+            };
+            stdout(project.run(&["hook", "--agent", agent], &input.to_string()))
+        };
+
+        init("5");
+        start();
+        let [record] = turn_records(&project).try_into().unwrap();
+        fs::write(&record, "{").unwrap();
+        assert_ne!(stop("corrupt-record"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 1, "{agent}");
+
+        init("0");
+        fs::write(&record, "{").unwrap();
+        assert_ne!(stop("zero-threshold"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 2, "{agent}");
+
+        start();
+        assert_eq!(read_record(&record)["session"], "session-1");
+        project.write(".ark/config.json", "{");
+        assert_eq!(stop("corrupt-config-short"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 2, "{agent}");
+        start();
+        backdate(&record, 5 * 60);
+        assert_ne!(stop("corrupt-config-long"), skip_output, "{agent}");
+        assert_eq!(task_count(&project), 3, "{agent}");
+    }
+}
+
+#[test]
+fn init_preserves_hooks_on_config_failure_and_repairs_corrupt_json() {
+    let project = Project::new();
+    const SETTINGS: &str = ".claude/settings.json";
+    const CONFIG: &str = ".ark/config.json";
+    let original = "{\"hooks\":{}}\n";
+    project.write(SETTINGS, original);
+    fs::create_dir_all(project.path(CONFIG)).unwrap();
+
+    let init = || project.run(&["init", "--agent", "claude", "--min-minutes", "0"], "y\n");
+    assert!(!init().status.success());
+    assert_eq!(project.read(SETTINGS), original);
+
+    fs::remove_dir(project.path(CONFIG)).unwrap();
+    project.write(CONFIG, "{");
+    assert!(stdout(init()).contains("after every turn"));
+    let hooks: Value = serde_json::from_str(&project.read(SETTINGS)).unwrap();
+    assert_eq!(hooks["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        hooks["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+        1
+    );
+    let config: Value = serde_json::from_str(&project.read(CONFIG)).unwrap();
+    assert_eq!(config, json!({"min_minutes": 0}));
+}
+
+#[test]
 fn claude_retrospects_only_turns_that_reach_the_threshold() {
     let project = Project::new();
     let root = project.0.path();

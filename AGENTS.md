@@ -6,6 +6,7 @@
 
 - 구현 이슈 하나: [issue-orchestration](.agents/skills/issue-orchestration/SKILL.md)
 - 여러 이슈의 순서와 배정: [issue-sweep](.agents/skills/issue-sweep/SKILL.md)
+- 중복 제거와 공통화 후보를 이슈로 등록: [refactor-scan](.agents/skills/refactor-scan/SKILL.md)
 - README, CLI 안내, 설계 문서, PR 설명: [technical-writing](.agents/skills/technical-writing/SKILL.md)
 - `AGENTS.md`, `CLAUDE.md`, `SKILL.md`: [agent-instructions](.agents/skills/agent-instructions/SKILL.md)
 

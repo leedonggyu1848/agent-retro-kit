@@ -3,9 +3,10 @@
 //! Every page and API request must name this server as its `Host`, and a request that sends an
 //! `Origin` must come from this server. The page requires the per-run token in its query string,
 //! and the API requires it in the `X-Ark-Token` header, which a cross-origin page cannot send
-//! without a preflight that this server never approves. Proposal requests open the store and
-//! release its lock before responding, so hooks never wait on a running UI.
+//! without a preflight that this server never approves. Writes also require an `Origin` matching
+//! the request's `Host`. Proposal requests release the store lock before sending a response.
 
+mod proposals;
 mod skills;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -50,8 +51,8 @@ pub fn serve(project: Project, port: Option<u16>) -> Result<()> {
     );
     println!("Press Ctrl+C to stop.");
 
-    for request in server.incoming_requests() {
-        let response = guard.respond(&project, &request);
+    for mut request in server.incoming_requests() {
+        let response = guard.respond(&project, &mut request);
         if let Err(error) = request.respond(response) {
             eprintln!("ark: send ui response: {error}");
         }
@@ -67,14 +68,63 @@ struct Guard {
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
 
 impl Guard {
-    fn respond(&self, project: &Project, request: &Request) -> Reply {
-        if !self.trusted_host(request) || !self.trusted_origin(request) {
-            return text(403, "Forbidden");
+    fn respond(&self, project: &Project, request: &mut Request) -> Reply {
+        let url = request.url();
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let is_api = path.starts_with("/api/");
+        if !self.trusted_request(request) {
+            return if is_api {
+                json_error(403, "Forbidden")
+            } else {
+                text(403, "Forbidden")
+            };
         }
-        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
-        if *request.method() != Method::Get {
-            return text(405, "Method Not Allowed");
+
+        let action = match path {
+            "/api/proposals/merge" => Some(proposals::Action::Merge),
+            "/api/proposals/reject" => Some(proposals::Action::Reject),
+            _ => None,
+        };
+        let allowed_method = if action.is_some() {
+            Method::Post
+        } else {
+            Method::Get
+        };
+        if *request.method() != allowed_method {
+            let response = if is_api {
+                json_error(405, "Method Not Allowed")
+            } else {
+                text(405, "Method Not Allowed")
+            };
+            return response.with_header(
+                Header::from_bytes("Allow", allowed_method.as_str()).expect("valid Allow header"),
+            );
         }
+        if is_api && !header(request, TOKEN_HEADER).is_some_and(|token| self.valid_token(token)) {
+            return json_error(403, "missing or invalid token");
+        }
+        if let Some(action) = action {
+            return proposals::process(project, request, action);
+        }
+        if is_api {
+            return match path {
+                "/api/skills" => json_reply(200, json!({ "skills": skills::list(project) })),
+                "/api/proposals" => match Store::list(project, None) {
+                    Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),
+                    Err(error) => {
+                        eprintln!("ark: {path}: {error:#}");
+                        json_error(500, format!("{error:#}"))
+                    }
+                },
+                _ => match path.strip_prefix("/api/proposals/") {
+                    Some(id) if !id.is_empty() && !id.contains('/') => {
+                        proposals::detail(project, id)
+                    }
+                    _ => json_error(404, "Not Found"),
+                },
+            };
+        }
+
         match path {
             "/" => {
                 let token = query
@@ -87,36 +137,20 @@ impl Guard {
             }
             "/app.js" => content(SCRIPT, "text/javascript; charset=utf-8"),
             "/style.css" => content(STYLE, "text/css; charset=utf-8"),
-            "/api/proposals" | "/api/skills" => {
-                let token = header(request, TOKEN_HEADER);
-                if !token.is_some_and(|token| self.valid_token(token)) {
-                    return json_reply(403, json!({"error": "missing or invalid token"}));
-                }
-                if path == "/api/skills" {
-                    return json_reply(200, json!({ "skills": skills::list(project) }));
-                }
-                match Store::list(project, None) {
-                    Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),
-                    Err(error) => {
-                        eprintln!("ark: {path}: {error:#}");
-                        json_reply(500, json!({ "error": format!("{error:#}") }))
-                    }
-                }
-            }
             _ => text(404, "Not Found"),
         }
     }
 
-    fn trusted_host(&self, request: &Request) -> bool {
-        header(request, "Host").is_some_and(|host| self.is_local(host))
-    }
-
-    fn trusted_origin(&self, request: &Request) -> bool {
-        match header(request, "Origin") {
-            None => true,
-            Some(origin) => origin
-                .strip_prefix("http://")
-                .is_some_and(|host| self.is_local(host)),
+    fn trusted_request(&self, request: &Request) -> bool {
+        let Some(host) = header(request, "Host").filter(|host| self.is_local(host)) else {
+            return false;
+        };
+        let mut origins = header_values(request, "Origin");
+        match origins.next() {
+            None => *request.method() != Method::Post,
+            Some(origin) => {
+                origin.strip_prefix("http://") == Some(host) && origins.next().is_none()
+            }
         }
     }
 
@@ -142,10 +176,16 @@ impl Guard {
 }
 
 fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    let mut values = header_values(request, name);
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn header_values<'a>(request: &'a Request, name: &'static str) -> impl Iterator<Item = &'a str> {
     request
         .headers()
         .iter()
-        .find(|header| header.field.equiv(name))
+        .filter(move |header| header.field.equiv(name))
         .map(|header| header.value.as_str())
 }
 
@@ -181,4 +221,8 @@ fn json_reply(status: u16, body: serde_json::Value) -> Reply {
         Response::from_string(body.to_string()).with_status_code(status),
         "application/json",
     )
+}
+
+fn json_error(status: u16, message: impl Into<String>) -> Reply {
+    json_reply(status, json!({ "error": message.into() }))
 }

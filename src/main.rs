@@ -105,7 +105,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         target: Option<PathBuf>,
     },
-    #[command(about = "Serve a local page that lists pending proposals")]
+    #[command(about = "Serve a local page to review, merge, or reject proposals")]
     Ui {
         /// Listen on this port of 127.0.0.1. Defaults to a free port chosen by the OS.
         #[arg(long, value_name = "N")]

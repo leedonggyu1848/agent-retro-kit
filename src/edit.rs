@@ -61,8 +61,20 @@ pub fn edit(target: &Path, contents: &str) -> Result<Option<Edited>> {
         edited.remove();
         return Err(error);
     }
-    let saved = fs::read_to_string(&edited.file)
-        .with_context(|| format!("read {}", edited.file.display()))?;
+    let saved = match fs::read(&edited.file) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(saved) => saved,
+            Err(_) => bail!(
+                "{} is not UTF-8 text. Your edit is kept there.",
+                edited.file.display()
+            ),
+        },
+        Err(error) => {
+            let message = format!("read {}", edited.file.display());
+            edited.remove();
+            return Err(anyhow::Error::new(error).context(message));
+        }
+    };
     if saved == contents {
         edited.remove();
         return Ok(None);

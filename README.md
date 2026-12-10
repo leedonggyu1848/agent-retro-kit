@@ -164,7 +164,7 @@ ark ui --port 8765
 
 - 서버는 `127.0.0.1`에만 바인딩하고, 실행할 때마다 새 토큰을 만들어 주소에 넣습니다. 토큰이 없거나 틀린 요청, 다른 `Origin`이나 `Host`에서 온 요청은 거부합니다. 주소를 다른 사람과 공유하지 않습니다.
 - **Project skills**에서 `.agents/skills/*/SKILL.md`와 예전 경로인 `.claude/skills/*/SKILL.md`의 이름, 설명, 파일 경로를 확인합니다. 행을 펼치면 Markdown 본문을 원문으로 읽을 수 있습니다. Frontmatter의 `name`과 `description`은 한 줄씩 `key: value`로 작성합니다. 읽거나 해석할 수 없는 항목에는 경로와 오류가 표시됩니다.
-- 페이지는 읽기 전용입니다. 제안 상세 확인과 적용, 거절은 `ark show`, `ark merge`, `ark reject`로 합니다.
+- 페이지는 읽기 전용입니다. 제안 상세 확인과 편집, 적용, 거절은 `ark show`, `ark edit`, `ark merge`, `ark reject`로 합니다.
 - 서버는 요청을 처리할 때만 `.ark/`를 잠그므로, 실행 중에도 에이전트의 회고 hook이 제안을 제출할 수 있습니다. 새로 고치면 새 제안이 보입니다.
 - `Ctrl+C`로 서버를 종료합니다.
 

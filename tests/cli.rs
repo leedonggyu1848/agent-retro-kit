@@ -1944,3 +1944,35 @@ fn edit_keeps_the_text_when_the_proposal_changes_during_editing() {
     assert_eq!(record["contents"], "Run cargo test.\n");
     assert!(record.get("edited_at").is_none());
 }
+
+#[test]
+fn edit_cleans_up_a_removed_file_and_keeps_text_that_is_not_utf8() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("unreadable");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Root");
+    let path = format!(".ark/proposals/{id}/proposal.json");
+    let record = project.read(&path);
+
+    let error = stderr(project.edit(&id, "rm \"$1\"", &[]));
+    assert!(
+        error.contains(&format!("proposal {id} is unchanged")),
+        "{error}"
+    );
+    assert_eq!(project.temporary_files(), 0);
+
+    let error = stderr(project.edit(&id, "printf '\\377\\n' > \"$1\"", &[]));
+    assert!(
+        error.contains("is not UTF-8 text. Your edit is kept there."),
+        "{error}"
+    );
+    let kept = error
+        .split_once("unchanged: ")
+        .unwrap()
+        .1
+        .split(" is not UTF-8")
+        .next()
+        .unwrap();
+    assert_eq!(fs::read(kept).unwrap(), b"\xff\n");
+    assert_eq!(project.read(&path), record);
+}

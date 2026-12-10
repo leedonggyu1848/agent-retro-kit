@@ -10,20 +10,21 @@ mod retro;
 mod turn;
 mod ui;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
 use uuid::Uuid;
 
 use crate::install::{Agent, HookEvent};
 use crate::project::Project;
 use crate::proposals::{
-    PendingProposal, ProcessedProposal, ProposalDetail, RebaseOutcome, Store, TargetStats,
-    format_utc,
+    PendingProposal, ProcessedProposal, ProposalDetail, RebaseOutcome, StaleProposal, Store,
+    TargetStats, format_utc,
 };
 
 #[derive(Parser)]
@@ -59,16 +60,21 @@ enum Command {
         task_key: Option<String>,
     },
     #[command(about = "List pending proposals")]
-    List,
+    List {
+        /// Only list proposals for this target file, as shown by `ark list`, or for the
+        /// skill with this name
+        #[arg(long, value_name = "PATH")]
+        target: Option<PathBuf>,
+    },
     #[command(about = "Show a proposal and its diff")]
     Show {
         /// A proposal ID or a unique prefix of at least 4 characters
         id: String,
     },
-    #[command(about = "Apply one pending proposal")]
+    #[command(about = "Apply pending proposals")]
     Merge {
-        /// A proposal ID or a unique prefix of at least 4 characters
-        id: String,
+        #[command(flatten)]
+        selection: Selection,
     },
     #[command(about = "Update a pending proposal against its current target")]
     Rebase {
@@ -80,20 +86,22 @@ enum Command {
         /// A proposal ID or a unique prefix of at least 4 characters
         id: String,
     },
-    #[command(about = "Reject one pending proposal")]
+    #[command(about = "Reject pending proposals")]
     Reject {
-        /// A proposal ID or a unique prefix of at least 4 characters
-        id: String,
+        #[command(flatten)]
+        selection: Selection,
     },
     #[command(about = "List merged and rejected proposals in the order they were processed")]
     History {
-        /// Only show proposals for this target file, as shown by `ark list`
+        /// Only show proposals for this target file, as shown by `ark list`, or for the
+        /// skill with this name
         #[arg(long, value_name = "PATH")]
         target: Option<PathBuf>,
     },
     #[command(about = "Count proposals and their merge and reject rates per target file")]
     Stats {
-        /// Only count proposals for this target file, as shown by `ark list`
+        /// Only count proposals for this target file, as shown by `ark list`, or for the
+        /// skill with this name
         #[arg(long, value_name = "PATH")]
         target: Option<PathBuf>,
     },
@@ -126,6 +134,64 @@ enum Command {
     },
 }
 
+/// The proposals `ark merge` or `ark reject` processes.
+#[derive(Args)]
+struct Selection {
+    /// Proposal IDs or unique prefixes of at least 4 characters
+    #[arg(
+        value_name = "ID",
+        required_unless_present_any = ["all", "target"],
+        conflicts_with_all = ["all", "target"]
+    )]
+    ids: Vec<String>,
+    /// Select every pending proposal, after confirmation
+    #[arg(long)]
+    all: bool,
+    /// Select the pending proposals for this target file or skill name, after confirmation
+    #[arg(long, value_name = "PATH")]
+    target: Option<PathBuf>,
+    /// Process the selected proposals without asking for confirmation
+    #[arg(long, short)]
+    yes: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Merge,
+    Reject,
+}
+
+impl Action {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Reject => "reject",
+        }
+    }
+
+    fn past(self) -> &'static str {
+        match self {
+            Self::Merge => "merged",
+            Self::Reject => "rejected",
+        }
+    }
+
+    /// Processes one proposal and prints its result line.
+    fn apply(self, store: &Store, project: &Project, id: Uuid) -> Result<()> {
+        match self {
+            Self::Merge => {
+                let path = store.merge(project, id)?;
+                println!("Merged {id} into {}.", path.display());
+            }
+            Self::Reject => {
+                store.reject(project, id)?;
+                println!("Rejected {id}.");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(code) => code,
@@ -151,17 +217,17 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Uninstall { agent } => install::uninstall(&project, agent)?,
         Command::Doctor => return doctor::run(&project),
         Command::Retro { task_key } => retro::print(&project, task_key)?,
-        Command::List => print_list(&Store::list(&project)?),
+        Command::List { target } => {
+            print_list(
+                &Store::list(&project, target.as_deref())?,
+                target.as_deref(),
+            );
+        }
         Command::Show { id } => {
             let store = proposal_store(&id)?;
             print_detail(&store.show(store.resolve(&id)?)?);
         }
-        Command::Merge { id } => {
-            let store = proposal_store(&id)?;
-            let id = store.resolve(&id)?;
-            let path = store.merge(&project, id)?;
-            println!("Merged {id} into {}.", path.display());
-        }
+        Command::Merge { selection } => return process(&project, Action::Merge, selection),
         Command::Rebase { id } => {
             let store = proposal_store(&id)?;
             let id = store.resolve(&id)?;
@@ -201,12 +267,7 @@ fn run(command: Command) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Reject { id } => {
-            let store = proposal_store(&id)?;
-            let id = store.resolve(&id)?;
-            store.reject(&project, id)?;
-            println!("Rejected {id}.");
-        }
+        Command::Reject { selection } => return process(&project, Action::Reject, selection),
         Command::History { target } => {
             print_history(
                 &Store::history(&project, target.as_deref())?,
@@ -227,9 +288,116 @@ fn run(command: Command) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_list(proposals: &[PendingProposal]) {
+/// Merges or rejects the selected proposals. One ID keeps the single-proposal behavior;
+/// several IDs, `--all`, or `--target` process each proposal independently and report it.
+fn process(project: &Project, action: Action, selection: Selection) -> Result<ExitCode> {
+    let missing_state = |inputs: &[String]| {
+        format!(
+            "no retrospective state for {} in this project",
+            inputs.join(" ")
+        )
+    };
+    if let [id] = selection.ids.as_slice() {
+        let store = Store::existing(project)?.with_context(|| missing_state(&selection.ids))?;
+        let id = store.resolve(id)?;
+        action.apply(&store, project, id)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let inputs = if selection.ids.is_empty() {
+        let target = selection.target.as_deref();
+        let pending = Store::list(project, target)?;
+        if pending.is_empty() {
+            print_list(&pending, target);
+            return Ok(ExitCode::SUCCESS);
+        }
+        let count = plural(pending.len());
+        println!("Selected {count}:");
+        print_list(&pending, target);
+        if !selection.yes {
+            // The lock is not held while waiting for an answer, so hooks keep running.
+            ensure!(
+                io::stdin().is_terminal(),
+                "confirmation needs a terminal. Pass --yes to {} the selected proposals.",
+                action.verb()
+            );
+            if !install::approved(&format!("{} {count}?", capitalize(action.verb())))? {
+                println!("No proposals were {}.", action.past());
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+        pending
+            .iter()
+            .map(|proposal| proposal.id.to_string())
+            .collect()
+    } else {
+        selection.ids
+    };
+
+    let store = Store::existing(project)?.with_context(|| missing_state(&inputs))?;
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    let mut failed = Vec::new();
+    for input in &inputs {
+        total += 1;
+        let id = match store.resolve(input) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("ark: {error:#}");
+                failed.push(input.clone());
+                continue;
+            }
+        };
+        if !seen.insert(id) {
+            total -= 1;
+            continue;
+        }
+        if let Err(error) = action.apply(&store, project, id) {
+            if error.is::<StaleProposal>() {
+                eprintln!(
+                    "ark: {error:#} Run `ark rebase {id}` to update it, then {} it again.",
+                    action.verb()
+                );
+            } else {
+                eprintln!("ark: {error:#}");
+            }
+            failed.push(id.to_string());
+        }
+    }
+    if failed.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprintln!(
+        "ark: {} of {} were not {}: {}",
+        failed.len(),
+        plural(total),
+        action.past(),
+        failed.join(", ")
+    );
+    Ok(ExitCode::FAILURE)
+}
+
+fn plural(count: usize) -> String {
+    match count {
+        1 => "1 proposal".to_owned(),
+        _ => format!("{count} proposals"),
+    }
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn print_list(proposals: &[PendingProposal], target: Option<&Path>) {
     if proposals.is_empty() {
-        println!("No pending proposals.");
+        match target {
+            Some(target) => println!("No pending proposals for {}.", target.display()),
+            None => println!("No pending proposals."),
+        }
     }
     for proposal in proposals {
         println!(

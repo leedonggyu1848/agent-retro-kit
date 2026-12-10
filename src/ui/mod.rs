@@ -95,7 +95,7 @@ impl Guard {
                 if path == "/api/skills" {
                     return json_reply(200, json!({ "skills": skills::list(project) }));
                 }
-                match Store::list(project) {
+                match Store::list(project, None) {
                     Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),
                     Err(error) => {
                         eprintln!("ark: {path}: {error:#}");

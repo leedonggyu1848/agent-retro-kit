@@ -357,8 +357,9 @@ impl Store {
         Ok(())
     }
 
-    /// Returns submitted proposals that still wait for review, ordered by ID.
-    pub fn list(project: &Project) -> Result<Vec<PendingProposal>> {
+    /// Returns submitted proposals that still wait for review, optionally only those for
+    /// `target`, ordered by ID.
+    pub fn list(project: &Project, target: Option<&Path>) -> Result<Vec<PendingProposal>> {
         let store = Self::existing(project)?;
         let proposals = store
             .as_ref()
@@ -376,6 +377,9 @@ impl Store {
             let Some(record) = Record::read(&directory)? else {
                 continue;
             };
+            if target.is_some_and(|target| !target_matches(target, &record.proposal.path)) {
+                continue;
+            }
             if let State::Submitted {
                 status: Status::Pending | Status::Applying,
                 change,
@@ -451,7 +455,6 @@ impl Store {
         let Some(proposals) = store.directory.child(PROPOSAL_DIRECTORY, false)? else {
             return Ok(Vec::new());
         };
-        let target = target.map(normalize_target);
         let mut submitted = Vec::new();
         for id in proposal_ids(&proposals)? {
             let Some(directory) = proposals.child(id.to_string(), false)? else {
@@ -462,9 +465,7 @@ impl Store {
             };
             let proposal = record.proposal;
             if matches!(proposal.state, State::Draft)
-                || target
-                    .as_ref()
-                    .is_some_and(|target| *target != normalize_target(&proposal.path))
+                || target.is_some_and(|target| !target_matches(target, &proposal.path))
             {
                 continue;
             }
@@ -596,11 +597,13 @@ impl Store {
         }
         Project::validate_target(&record.proposal.path)?;
         let path = directory.path().join(name);
-        ensure!(
-            current.contents == record.proposal.base.as_bytes(),
-            "{} changed since the proposal was drafted. Proposal {id} is still pending.",
-            path.display(),
-        );
+        if current.contents != record.proposal.base.as_bytes() {
+            return Err(StaleProposal(format!(
+                "{} changed since the proposal was drafted. Proposal {id} is still pending.",
+                path.display(),
+            ))
+            .into());
+        }
 
         record.set_status(Status::Applying)?;
         let (_, change) = record.pending(id)?;
@@ -754,6 +757,38 @@ impl Record {
     }
 }
 
+/// The error `Store::merge` returns when the target changed after the proposal was drafted,
+/// so `ark rebase` can update the proposal.
+#[derive(Debug)]
+pub struct StaleProposal(String);
+
+impl std::fmt::Display for StaleProposal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaleProposal {}
+
+/// Whether a `--target` filter selects a proposal for `path`. The filter is a path relative
+/// to the project root, compared without `./` or a trailing `/`, or a skill name that
+/// selects `<config>/skills/<name>/SKILL.md`.
+pub fn target_matches(filter: &Path, path: &Path) -> bool {
+    let filter = normalize_target(filter);
+    let path = normalize_target(path);
+    if filter == path {
+        return true;
+    }
+    let [Component::Normal(skill)] = filter.components().collect::<Vec<_>>()[..] else {
+        return false;
+    };
+    matches!(
+        path.components().collect::<Vec<_>>()[..],
+        [Component::Normal(_), Component::Normal(skills), Component::Normal(name), Component::Normal(file)]
+            if skills == "skills" && name == skill && file == "SKILL.md"
+    )
+}
+
 /// Compares target paths written as `AGENTS.md` and `./AGENTS.md` as the same file.
 fn normalize_target(path: &Path) -> PathBuf {
     path.components()
@@ -804,6 +839,31 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn target_filters_match_paths_and_skill_names() {
+        let skill = Path::new(".agents/skills/review/SKILL.md");
+        let legacy = Path::new(".claude/skills/review/SKILL.md");
+        for filter in [
+            "review",
+            "./.agents/skills/review/SKILL.md",
+            ".agents/skills/review/SKILL.md/",
+        ] {
+            assert!(target_matches(Path::new(filter), skill), "{filter}");
+        }
+        assert!(target_matches(Path::new("review"), legacy));
+        assert!(!target_matches(
+            Path::new(".agents/skills/review/SKILL.md"),
+            legacy
+        ));
+        assert!(!target_matches(Path::new("docs"), skill));
+        assert!(!target_matches(Path::new("review"), Path::new("AGENTS.md")));
+        assert!(target_matches(
+            Path::new("./AGENTS.md"),
+            Path::new("AGENTS.md")
+        ));
+        assert!(!target_matches(Path::new("SKILL.md"), skill));
+    }
 
     #[test]
     fn format_utc_writes_rfc3339() {

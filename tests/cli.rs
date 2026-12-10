@@ -2309,3 +2309,199 @@ fn rebase_refuses_ineligible_proposals_and_missing_targets() {
     assert!(!project.path("AGENTS.md").exists());
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn list_filters_pending_proposals_by_target_or_skill_name() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let a = project.task("filter-a");
+    let b = project.task("filter-b");
+    project.proposal(&a, "AGENTS.md", "Run cargo test.\n", "A");
+    project.proposal(
+        &b,
+        ".agents/skills/docs/SKILL.md",
+        "Read the docs twice.\n",
+        "B",
+    );
+    let skill = format!("{b}\tB\t.agents/skills/docs/SKILL.md\n");
+
+    for target in [
+        "docs",
+        "./.agents/skills/docs/SKILL.md",
+        ".agents/skills/docs/SKILL.md/",
+    ] {
+        assert_eq!(
+            stdout(project.run(&["list", "--target", target], "")),
+            skill
+        );
+    }
+    assert_eq!(
+        stdout(project.run(&["list", "--target", "AGENTS.md"], "")),
+        format!("{a}\tA\tAGENTS.md\n")
+    );
+    assert_eq!(
+        stdout(project.run(&["list", "--target", "review"], "")),
+        "No pending proposals for review.\n"
+    );
+    assert_eq!(
+        stdout(project.run(&["stats", "--target", "docs"], "")),
+        "target\ttotal\tpending\tmerged\trejected\tmerge rate\treject rate\n\
+         .agents/skills/docs/SKILL.md\t1\t1\t0\t0\t-\t-\n"
+    );
+}
+
+#[test]
+fn merge_and_reject_take_several_ids_and_report_each() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    project.write(".agents/skills/review/SKILL.md", "Review.\n");
+    let ids = ["many-a", "many-b", "many-c", "many-d"].map(|key| project.task(key));
+    let [a, b, c, d] = &ids;
+    project.proposal(a, "AGENTS.md", "Run cargo test.\n", "A");
+    project.proposal(
+        b,
+        ".agents/skills/docs/SKILL.md",
+        "Read the docs twice.\n",
+        "B",
+    );
+    project.proposal(c, ".agents/skills/review/SKILL.md", "Review twice.\n", "C");
+    project.proposal(d, "AGENTS.md", "Run cargo check.\n", "D");
+
+    // Prefixes resolve, a repeated ID runs once, and no confirmation is needed.
+    let output = project.run(&["merge", &a[..8], b, a], "");
+    assert_eq!(
+        stdout(output),
+        format!("Merged {a} into AGENTS.md.\nMerged {b} into .agents/skills/docs/SKILL.md.\n")
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run cargo test.\n");
+
+    // Failures are reported and do not stop the remaining proposals.
+    let output = project.run(&["reject", a, "zzzz", c, d], "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("Rejected {c}.\nRejected {d}.\n")
+    );
+    let errors = stderr(output);
+    assert_eq!(
+        errors,
+        format!(
+            "ark: proposal {a} is not pending\n\
+             ark: proposal zzzz does not exist\n\
+             ark: 2 of 4 proposals were not rejected: {a}, zzzz\n"
+        )
+    );
+    assert!(stdout(project.run(&["show", a], "")).contains("[merged]"));
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        "No pending proposals.\n"
+    );
+    assert_eq!(project.read(".agents/skills/review/SKILL.md"), "Review.\n");
+}
+
+#[test]
+fn merging_a_target_selection_stops_later_proposals_for_the_same_file() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let ids = ["same-a", "same-b", "same-c"].map(|key| project.task(key));
+    let mut same = [ids[0].clone(), ids[1].clone()];
+    same.sort();
+    let [first, second] = &same;
+    project.proposal(first, "AGENTS.md", "Run cargo test.\n", "First");
+    project.proposal(second, "AGENTS.md", "Run cargo check.\n", "Second");
+    project.proposal(
+        &ids[2],
+        ".agents/skills/docs/SKILL.md",
+        "Read twice.\n",
+        "Docs",
+    );
+
+    let output = project.run(&["merge", "--target", "./AGENTS.md", "--yes"], "");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "Selected 2 proposals:\n\
+             {first}\tFirst\tAGENTS.md\n\
+             {second}\tSecond\tAGENTS.md\n\
+             Merged {first} into AGENTS.md.\n"
+        )
+    );
+    let root = project.path("").canonicalize().unwrap();
+    assert_eq!(
+        stderr(output),
+        format!(
+            "ark: {}/AGENTS.md changed since the proposal was drafted. Proposal {second} is still pending. \
+             Run `ark rebase {second}` to update it, then merge it again.\n\
+             ark: 1 of 2 proposals were not merged: {second}\n",
+            root.display()
+        )
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run cargo test.\n");
+    assert!(stdout(project.run(&["show", first], "")).contains("[merged]"));
+    let list = stdout(project.run(&["list"], ""));
+    assert!(
+        list.contains(second.as_str()) && list.contains(&ids[2]) && !list.contains(first.as_str())
+    );
+    let record = project.read(&format!(".ark/proposals/{second}/proposal.json"));
+    assert!(record.contains("\"status\":\"pending\""));
+}
+
+#[test]
+fn selections_need_confirmation_and_all_selects_every_pending_proposal() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let a = project.task("all-a");
+    let b = project.task("all-b");
+    project.proposal(&a, "AGENTS.md", "Run cargo test.\n", "A");
+    project.proposal(&b, ".agents/skills/docs/SKILL.md", "Read twice.\n", "B");
+    let records = || [&a, &b].map(|id| project.read(&format!(".ark/proposals/{id}/proposal.json")));
+    let before = records();
+
+    // Without a terminal, a selection is listed and nothing changes unless --yes is given.
+    for args in [&["merge", "--all"][..], &["reject", "--target", "docs"]] {
+        let output = project.run(args, "y\n");
+        assert!(stderr(output).contains("Pass --yes"));
+    }
+    assert_eq!(records(), before);
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+
+    assert_eq!(
+        stdout(project.run(&["reject", "--target", "nothing", "--yes"], "")),
+        "No pending proposals for nothing.\n"
+    );
+    let mut expected = [
+        (&a, "A", "AGENTS.md"),
+        (&b, "B", ".agents/skills/docs/SKILL.md"),
+    ];
+    expected.sort();
+    let listed = expected
+        .iter()
+        .map(|(id, title, path)| format!("{id}\t{title}\t{path}\n"))
+        .collect::<String>();
+    let rejected = expected
+        .iter()
+        .map(|(id, ..)| format!("Rejected {id}.\n"))
+        .collect::<String>();
+    assert_eq!(
+        stdout(project.run(&["reject", "--all", "-y"], "")),
+        format!("Selected 2 proposals:\n{listed}{rejected}")
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+    assert_eq!(
+        stdout(project.run(&["list"], "")),
+        "No pending proposals.\n"
+    );
+    assert_eq!(
+        stdout(project.run(&["merge", "--all"], "")),
+        "No pending proposals.\n"
+    );
+
+    let usage = stderr(project.run(&["merge"], ""));
+    assert!(usage.contains("<ID>"));
+    let usage = stderr(project.run(&["merge", &a, "--all"], ""));
+    assert!(usage.contains("cannot be used with"));
+}

@@ -86,6 +86,23 @@ struct Record {
     proposal: Proposal,
 }
 
+/// A submitted proposal that waits for review.
+#[derive(Serialize)]
+pub struct PendingProposal {
+    pub id: Uuid,
+    pub title: String,
+    pub path: PathBuf,
+}
+
+/// The reviewable contents of one submitted proposal.
+pub struct ProposalDetail {
+    pub title: String,
+    pub status: String,
+    pub path: PathBuf,
+    pub reason: String,
+    pub diff: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ApplyingProposal {
     pub id: Uuid,
@@ -279,7 +296,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn list(project: &Project) -> Result<()> {
+    /// Returns submitted proposals that still wait for review, ordered by ID.
+    pub fn list(project: &Project) -> Result<Vec<PendingProposal>> {
         let store = Self::existing(project)?;
         let proposals = store
             .as_ref()
@@ -287,10 +305,9 @@ impl Store {
             .transpose()?
             .flatten();
         let Some(proposals) = proposals else {
-            println!("No pending proposals.");
-            return Ok(());
+            return Ok(Vec::new());
         };
-        let mut found = false;
+        let mut pending = Vec::new();
         for id in proposal_ids(&proposals)? {
             let Some(directory) = proposals.child(id.to_string(), false)? else {
                 continue;
@@ -303,38 +320,37 @@ impl Store {
                 change,
             } = record.proposal.state
             {
-                println!("{id}\t{}\t{}", change.title, record.proposal.path.display());
-                found = true;
+                pending.push(PendingProposal {
+                    id,
+                    title: change.title,
+                    path: record.proposal.path,
+                });
             }
         }
-        if !found {
-            println!("No pending proposals.");
-        }
-        Ok(())
+        Ok(pending)
     }
 
-    pub fn show(&self, id: Uuid) -> Result<()> {
+    pub fn show(&self, id: Uuid) -> Result<ProposalDetail> {
         let Record { proposal, .. } = self.record(id)?;
         let State::Submitted { status, change } = proposal.state else {
             bail!("proposal {id} has not been submitted");
         };
-        println!(
-            "{} [{status}]\n{}\n\n{}",
-            change.title,
-            proposal.path.display(),
-            change.reason
-        );
         let path = proposal.path.to_string_lossy();
-        print!(
-            "{}",
-            TextDiff::from_lines(&proposal.base, &change.contents)
-                .unified_diff()
-                .header(&format!("a/{path}"), &format!("b/{path}")),
-        );
-        Ok(())
+        let diff = TextDiff::from_lines(&proposal.base, &change.contents)
+            .unified_diff()
+            .header(&format!("a/{path}"), &format!("b/{path}"))
+            .to_string();
+        Ok(ProposalDetail {
+            title: change.title,
+            status: status.to_string(),
+            path: proposal.path,
+            reason: change.reason,
+            diff,
+        })
     }
 
-    pub fn merge(&self, project: &Project, id: Uuid) -> Result<()> {
+    /// Applies a pending proposal and returns the path it was merged into.
+    pub fn merge(&self, project: &Project, id: Uuid) -> Result<PathBuf> {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
         let (directory, name) = if status == Status::Applying {
@@ -350,7 +366,7 @@ impl Store {
             )
         })?;
         if status == Status::Applying && current.contents == change.contents.as_bytes() {
-            return record.finish_merge(id);
+            return record.finish_merge();
         }
         Project::validate_target(&record.proposal.path)?;
         let path = directory.path().join(name);
@@ -368,7 +384,7 @@ impl Store {
             change.contents.as_bytes(),
             id,
         )?;
-        record.finish_merge(id)
+        record.finish_merge()
     }
 
     pub fn reject(&self, project: &Project, id: Uuid) -> Result<()> {
@@ -387,7 +403,6 @@ impl Store {
         }
 
         record.set_status(Status::Rejected)?;
-        println!("Rejected {id}.");
         Ok(())
     }
 
@@ -453,10 +468,9 @@ impl Record {
         self.save()
     }
 
-    fn finish_merge(&mut self, id: Uuid) -> Result<()> {
+    fn finish_merge(&mut self) -> Result<PathBuf> {
         self.set_status(Status::Merged)?;
-        println!("Merged {id} into {}.", self.proposal.path.display());
-        Ok(())
+        Ok(self.proposal.path.clone())
     }
 }
 
@@ -517,7 +531,10 @@ mod tests {
         )
         .unwrap();
 
-        for result in [store.merge(&project, id), store.reject(&project, id)] {
+        for result in [
+            store.merge(&project, id).map(drop),
+            store.reject(&project, id),
+        ] {
             assert!(
                 result
                     .unwrap_err()

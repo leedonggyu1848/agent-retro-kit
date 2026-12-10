@@ -391,6 +391,9 @@ fn doctor_detects_corrupted_json_in_settings_and_ark_config() {
 
         assert!(!output.status.success(), "{bad_config}:\n{stdout}");
         assert!(stdout.contains("config: problem"), "{stdout}");
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(log.contains("ark: doctor (state): problem:"), "{log}");
+        assert!(log.contains(".ark/config.json"), "{log}");
         assert!(
             stdout.contains("ark init --agent codex --min-minutes 5"),
             "{stdout}"

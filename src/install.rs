@@ -6,6 +6,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::diagnostics;
 use crate::files::{Directory, Snapshot};
 use crate::project::Project;
 use crate::proposals::STATE_DIRECTORY;
@@ -578,10 +579,10 @@ pub fn uninstall(project: &Project, agent: Agent) -> Result<()> {
         if let Some(identity) = created.directory
             && let Err(error) = project.root.remove_empty_child(dir_name, identity)
         {
-            eprintln!(
-                "ark: clean up {}: {error:#}",
+            diagnostics::warning(format_args!(
+                "clean up {}: {error:#}",
                 project.root.path().join(dir_name).display()
-            );
+            ));
         }
     } else {
         let contents = format!("{}\n", serde_json::to_string_pretty(&settings)?);

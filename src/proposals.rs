@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use uuid::Uuid;
 
+use crate::diagnostics;
 use crate::files::Directory;
 use crate::project::{Project, check_new_skill, new_skill_template, text_file};
 use crate::rebase;
@@ -231,7 +232,12 @@ pub fn inspect_proposals(project: &Project, state: Option<&Directory>) -> Result
                         .ensure_no_recovery(id)
                         .err()
                         .map(|error| format!("{error:#}")),
-                    Err(_) => None,
+                    Err(error) => {
+                        diagnostics::warning(format_args!(
+                            "inspect recovery for proposal {id}: {error:#}"
+                        ));
+                        None
+                    }
                 };
                 summary.applying.push(ApplyingProposal {
                     id,
@@ -702,13 +708,24 @@ impl Store {
     pub fn reject(&self, project: &Project, id: Uuid) -> Result<()> {
         let mut record = self.record(id)?;
         let (status, change) = record.pending(id)?;
-        if status == Status::Applying
-            && let Ok((directory, name)) = project.recovery_target(&record.proposal.path)
-        {
-            directory.ensure_no_recovery(id)?;
-            if directory.read(name).is_ok_and(|current| {
-                current.is_some_and(|file| file.contents == change.contents.as_bytes())
-            }) {
+        if status == Status::Applying {
+            let current = match project.recovery_target(&record.proposal.path) {
+                Ok((directory, name)) => {
+                    directory.ensure_no_recovery(id)?;
+                    directory.read(name)
+                }
+                Err(error) => Err(error),
+            };
+            if current
+                .inspect_err(|error| {
+                    diagnostics::warning(format_args!(
+                        "inspect recovery for proposal {id}: {error:#}"
+                    ));
+                })
+                .is_ok_and(|current| {
+                    current.is_some_and(|file| file.contents == change.contents.as_bytes())
+                })
+            {
                 record.set_status(Status::Merged)?;
                 return Err(
                     ProposalError::Conflict(format!("proposal {id} was already merged")).into(),

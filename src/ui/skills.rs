@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use rustix::fs::FileType;
 use serde::Serialize;
 
+use crate::diagnostics;
 use crate::files::Directory;
 use crate::project::Project;
 
@@ -25,6 +26,11 @@ pub(super) fn list(project: &Project) -> Vec<Skill> {
                 error: Some(format!("{error:#}")),
                 ..Skill::default()
             });
+        }
+    }
+    for skill in &skills {
+        if let Some(error) = &skill.error {
+            diagnostics::warning(format_args!("read skill {} in UI: {error}", skill.path));
         }
     }
     skills.sort_unstable_by(|left, right| left.path.cmp(&right.path));

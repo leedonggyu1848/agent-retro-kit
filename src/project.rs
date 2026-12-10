@@ -1,12 +1,13 @@
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{Mode, OFlags, open};
 
+use crate::diagnostics;
 use crate::files::{Directory, Snapshot};
 use crate::install::{Agent, is_configured};
 
@@ -188,8 +189,13 @@ impl Project {
         })();
         if result.is_err() {
             for (parent, name, identity) in created.iter().rev() {
-                if let Some(name) = name.to_str() {
-                    let _ = parent.remove_empty_child(name, *identity);
+                if let Some(name) = name.to_str()
+                    && let Err(error) = parent.remove_empty_child(name, *identity)
+                {
+                    diagnostics::warning(format_args!(
+                        "clean up {}: {error:#}",
+                        parent.path().join(name).display()
+                    ));
                 }
             }
         }
@@ -244,19 +250,31 @@ impl<'a> Checkout<'a> {
 
     fn at(root: &'a Path) -> Option<Self> {
         let marker = root.join(".git");
-        let metadata = marker.symlink_metadata().ok()?;
+        let metadata = git_lookup(&marker, marker.symlink_metadata(), true)?;
         let git_dir = if metadata.is_dir() {
             marker.clone()
         } else {
             root.join(read_git_path(&marker, b"gitdir: ")?)
         };
-        if !git_dir.join("HEAD").is_file() {
+        let head = git_dir.join("HEAD");
+        if !git_lookup(&head, head.metadata(), false)?.is_file() {
+            diagnostics::warning(format_args!(
+                "inspect Git checkout: {} is not a file",
+                head.display()
+            ));
             return None;
         }
         let (common_dir, linked) = match read_git_path(&git_dir.join("commondir"), b"") {
             Some(common) => {
                 let backlink = git_dir.join(read_git_path(&git_dir.join("gitdir"), b"")?);
-                if backlink.canonicalize().ok()? != marker.canonicalize().ok()? {
+                if git_lookup(&backlink, backlink.canonicalize(), false)?
+                    != git_lookup(&marker, marker.canonicalize(), false)?
+                {
+                    diagnostics::warning(format_args!(
+                        "inspect Git checkout: {} does not point back to {}",
+                        backlink.display(),
+                        marker.display()
+                    ));
                     return None;
                 }
                 (git_dir.join(common), true)
@@ -265,32 +283,65 @@ impl<'a> Checkout<'a> {
         };
         Some(Self {
             root,
-            common_dir: common_dir.canonicalize().ok()?,
+            common_dir: git_lookup(&common_dir, common_dir.canonicalize(), false)?,
             linked,
         })
     }
 }
 
-fn read_git_path(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
-    let fd = open(
-        file,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
+fn git_lookup<T>(path: &Path, result: io::Result<T>, allow_missing: bool) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            diagnostics::warning(format_args!(
+                "inspect Git checkout {}: {error}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+fn read_git_path(path: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    let fd = git_lookup(
+        path,
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from),
+        path.ends_with("commondir"),
+    )?;
     let file = File::from(fd);
-    let metadata = file.metadata().ok()?;
+    let metadata = git_lookup(path, file.metadata(), false)?;
     if !metadata.is_file() || metadata.len() > 8192 {
+        diagnostics::warning(format_args!(
+            "inspect Git checkout: invalid path file {}",
+            path.display()
+        ));
         return None;
     }
     let mut contents = Vec::new();
-    file.take(8193).read_to_end(&mut contents).ok()?;
-    let path = contents.strip_prefix(prefix)?;
-    let path = path
-        .strip_suffix(b"\r\n")
-        .or_else(|| path.strip_suffix(b"\n"))
-        .unwrap_or(path);
-    (!path.is_empty() && contents.len() <= 8192).then(|| PathBuf::from(OsStr::from_bytes(path)))
+    git_lookup(path, file.take(8193).read_to_end(&mut contents), false)?;
+    let git_path = contents.strip_prefix(prefix).and_then(|contents| {
+        let value = contents
+            .strip_suffix(b"\r\n")
+            .or_else(|| contents.strip_suffix(b"\n"))
+            .unwrap_or(contents);
+        (!value.is_empty()).then_some(value)
+    });
+    match git_path {
+        Some(value) if contents.len() <= 8192 => Some(PathBuf::from(OsStr::from_bytes(value))),
+        _ => {
+            diagnostics::warning(format_args!(
+                "inspect Git checkout: invalid path file {}",
+                path.display()
+            ));
+            None
+        }
+    }
 }
 
 /// Whether `name` follows the Agent Skills naming rule that new skills must use.

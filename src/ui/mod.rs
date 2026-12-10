@@ -14,6 +14,7 @@ use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
+use crate::diagnostics;
 use crate::project::Project;
 use crate::proposals::{STATE_DIRECTORY, Store};
 
@@ -54,7 +55,7 @@ pub fn serve(project: Project, port: Option<u16>) -> Result<()> {
     for mut request in server.incoming_requests() {
         let response = guard.respond(&project, &mut request);
         if let Err(error) = request.respond(response) {
-            eprintln!("ark: send ui response: {error}");
+            diagnostics::warning(format_args!("send UI response: {error}"));
         }
     }
     Ok(())
@@ -112,7 +113,7 @@ impl Guard {
                 "/api/proposals" => match Store::list(project, None) {
                     Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),
                     Err(error) => {
-                        eprintln!("ark: {path}: {error:#}");
+                        diagnostics::error(format_args!("list proposals in UI: {error:#}"));
                         json_error(500, format!("{error:#}"))
                     }
                 },

@@ -1,4 +1,3 @@
-mod diff3;
 mod doctor;
 mod edit;
 mod files;
@@ -6,6 +5,7 @@ mod hook;
 mod install;
 mod project;
 mod proposals;
+mod rebase;
 mod retro;
 mod turn;
 mod ui;
@@ -172,8 +172,8 @@ fn run(command: Command) -> Result<ExitCode> {
                 RebaseOutcome::Unchanged => {
                     println!("No changes. Proposal {id} already uses the current target.");
                 }
-                RebaseOutcome::Conflict(regions) => {
-                    eprint!("ark: proposal {id} has conflicts with the current target.\n{regions}");
+                RebaseOutcome::Conflict(marked) => {
+                    eprint!("ark: proposal {id} has conflicts with the current target.\n{marked}");
                     return Ok(ExitCode::FAILURE);
                 }
             }

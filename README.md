@@ -113,16 +113,16 @@ ark merge "$PROPOSAL_ID"
 
 ### 원본이 바뀐 제안 갱신하기
 
-원본이 바뀌어 `merge`가 중단되면 기존 대상 파일을 기준으로 대기 중인 제안을 갱신합니다. 예를 들어 같은 파일의 서로 다른 부분을 고친 제안 두 개 중 첫 번째 제안을 적용한 뒤 두 번째 제안에 `rebase`를 실행합니다.
+`ark rebase`를 실행하려면 Git이 설치되어 있고 `git` 명령을 `PATH`에서 찾을 수 있어야 합니다. 같은 파일의 서로 다른 부분을 고친 제안 두 개 중 첫 번째 제안을 적용한 뒤 두 번째 제안에 `rebase`를 실행합니다.
 
 ```sh
 ark rebase "$PROPOSAL_ID"
 ark show "$PROPOSAL_ID"
 ```
 
-`rebase`는 제안의 기준 내용, 현재 원본, 제안 내용을 줄 단위로 비교합니다. 충돌이 없으면 `Rebased <ID>.`를 출력하고 제안을 새 기준으로 저장합니다. `show`에서 `[pending]` 또는 `[pending, edited]` 상태와 새 diff를 확인한 뒤 `ark merge "$PROPOSAL_ID"`로 적용합니다. 원본이 기존 기준과 같으면 `No changes.`를 출력합니다.
+`rebase`는 `git merge-file`로 현재 원본, 제안의 기준 내용, 제안 내용을 3-way merge합니다. 충돌 없이 병합할 내용이 있으면 `Rebased <ID>.`를 출력하고 제안을 새 기준으로 저장합니다. `show`에서 `[pending]` 또는 `[pending, edited]` 상태와 새 diff를 확인한 뒤 `ark merge "$PROPOSAL_ID"`로 적용합니다. 원본이 기존 기준과 같으면 `No changes.`를 출력합니다.
 
-원본과 제안의 수정 구간이 겹치거나 맞닿으면 충돌할 수 있습니다. 충돌하면 표준 오류에 `current target`, `base`, `proposal` 표시와 함께 충돌 구간을 출력하고 종료 코드 1을 반환합니다. 대상 파일과 제안은 그대로 남습니다. 갱신 결과가 현재 원본과 같으면 제안은 그대로 남고 `ark reject "$PROPOSAL_ID"`로 거절할 수 있습니다.
+충돌하면 `current target`, `base`, `proposal` 표시가 포함된 병합 결과를 표준 오류에 출력하고 종료 코드 1을 반환합니다. 대상 파일과 제안은 그대로 남습니다. 갱신 결과가 현재 원본과 같으면 제안은 그대로 남고 `ark reject "$PROPOSAL_ID"`로 거절할 수 있습니다.
 
 적용이 중단된 제안, 이미 처리한 제안, 초안, 예전 경로의 제안, 삭제된 파일을 대상으로 한 제안은 갱신할 수 없습니다.
 

@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use uuid::Uuid;
 
-use crate::diff3;
 use crate::files::Directory;
 use crate::project::{Project, text_file};
+use crate::rebase;
 
 pub const STATE_DIRECTORY: &str = ".ark";
 const TASK_DIRECTORY: &str = "tasks";
@@ -539,15 +539,12 @@ impl Store {
         );
         let path = &snapshot.proposal.path;
         let current = project.read_target(path)?;
-        if current == snapshot.proposal.base {
-            return Ok(RebaseOutcome::Unchanged);
-        }
 
-        // Release the lock during the diff, then recheck both inputs before saving.
+        // Release the lock while Git merges, then recheck both inputs before saving.
         drop(self);
-        let contents = match diff3::merge(&snapshot.proposal.base, &current, &change.contents) {
-            Ok(contents) => contents,
-            Err(regions) => return Ok(RebaseOutcome::Conflict(regions)),
+        let contents = match rebase::merge(&current, &snapshot.proposal.base, &change.contents)? {
+            rebase::Merge::Clean(contents) => contents,
+            rebase::Merge::Conflict(marked) => return Ok(RebaseOutcome::Conflict(marked)),
         };
         let store =
             Self::existing(project)?.context("retrospective state disappeared during rebase")?;
@@ -561,6 +558,9 @@ impl Store {
             "{} changed during rebase. Try again.",
             path.display()
         );
+        if current == snapshot.proposal.base {
+            return Ok(RebaseOutcome::Unchanged);
+        }
         ensure!(
             contents != current,
             "the rebased proposal matches {}. Run `ark reject {id}` to dismiss it.",

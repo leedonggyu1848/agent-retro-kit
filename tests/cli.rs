@@ -2019,8 +2019,100 @@ fn rebase_lets_two_non_overlapping_proposals_merge_in_order() {
 }
 
 #[test]
+fn rebase_matches_git_on_repeated_lines() {
+    let cases = [
+        (
+            "keep insertions in order",
+            "HEAD\nc\nb\nANCHOR\n",
+            "HEAD\nb\nb\nz\nANCHOR\n",
+            "HEAD\nc\nb\nANCHOR\nEND\n",
+            "HEAD\nb\nb\nz\nANCHOR\nEND\n",
+        ),
+        (
+            "keep change ranges in order",
+            "HEAD\nc\nc\na\nb\nANCHOR\n",
+            "HEAD\na\na\ny\nb\nANCHOR\n",
+            "HEAD\nc\nc\na\nb\nANCHOR\nEND\n",
+            "HEAD\na\na\ny\nb\nANCHOR\nEND\n",
+        ),
+        (
+            "apply a shared insertion once",
+            "a\na\nd\n",
+            "z\na\na\nd\n",
+            "z\na\ny\nd\n",
+            "z\na\ny\nd\n",
+        ),
+        (
+            "delete only one repeated line",
+            "c\nd\nd\nb\nc\n",
+            "z\nc\nd\nb\nc\n",
+            "c\nd\nb\nb\ny\nc",
+            "z\nc\nd\nb\nb\ny\nc",
+        ),
+        (
+            "keep the existing repeated list item",
+            "- a\n- b\n",
+            "# H\n- a\n- b\n- b\n",
+            "- a\n- b\n- b\n",
+            "# H\n- a\n- b\n- b\n",
+        ),
+        (
+            "keep the existing repeated line",
+            "d\nb\n",
+            "x\nd\nb\nb\n",
+            "d\nb\nb\n",
+            "x\nd\nb\nb\n",
+        ),
+        (
+            "keep the existing single deletion",
+            "a\nb\nb\nb\nd\n",
+            "x\na\nb\nb\nd\n",
+            "a\nb\nb\nd\n",
+            "x\na\nb\nb\nd\n",
+        ),
+    ];
+    for (title, base, current, proposed, expected) in cases {
+        let project = Project::new();
+        project.write("AGENTS.md", base);
+        let id = project.task("repeated-lines");
+        project.proposal(&id, "AGENTS.md", proposed, title);
+        project.write("AGENTS.md", current);
+        let record = project.path(&format!(".ark/proposals/{id}/proposal.json"));
+        let before = fs::read(&record).unwrap();
+
+        let output = project.run(&["rebase", &id], "");
+        assert_eq!(project.read("AGENTS.md"), current, "{title}");
+        if expected == current {
+            assert_eq!(output.status.code(), Some(1), "{title}: {output:?}");
+            let error = stderr(output);
+            assert!(
+                error.contains(&format!("ark reject {id}")),
+                "{title}: {error}"
+            );
+            assert_eq!(fs::read(&record).unwrap(), before, "{title}");
+        } else {
+            stdout(output);
+            let rebased = read_record(&record);
+            assert_eq!(rebased["status"], "pending", "{title}");
+            assert_eq!(rebased["base"], current, "{title}");
+            assert_eq!(rebased["contents"], expected, "{title}");
+            stdout(project.run(&["merge", &id], ""));
+            assert_eq!(project.read("AGENTS.md"), expected, "{title}");
+        }
+    }
+}
+
+#[test]
 fn rebase_conflict_leaves_target_and_proposal_byte_identical() {
     let project = Project::new();
+    run_git(project.0.path(), &["init", "-q"]);
+    run_git(
+        project.0.path(),
+        &["config", "merge.conflictStyle", "invalid"],
+    );
+    let tmp = project.path("tmp");
+    fs::create_dir(&tmp).unwrap();
+    project.write("gitconfig", "[merge]\n\tconflictStyle = invalid\n");
     project.write("AGENTS.md", "Base.\n");
     let id = project.task("conflict");
     project.proposal(&id, "AGENTS.md", "Agent.\n", "Agent version");
@@ -2032,7 +2124,16 @@ fn rebase_conflict_leaves_target_and_proposal_byte_identical() {
     ];
     let before = paths.each_ref().map(|path| fs::read(path).unwrap());
 
-    let output = project.run(&["rebase", &id], "");
+    let output = Command::new(env!("CARGO_BIN_EXE_ark"))
+        .args(["rebase", &id])
+        .current_dir(project.0.path())
+        .env("TMPDIR", &tmp)
+        .env("GIT_CONFIG_GLOBAL", project.path("gitconfig"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "merge.conflictStyle")
+        .env("GIT_CONFIG_VALUE_0", "invalid")
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let error = stderr(output);
@@ -2040,7 +2141,61 @@ fn rebase_conflict_leaves_target_and_proposal_byte_identical() {
         "<<<<<<< current target\nPerson.\n||||||| base\nBase.\n=======\nAgent.\n>>>>>>> proposal\n"
     ));
     assert_eq!(paths.map(|path| fs::read(path).unwrap()), before);
+    assert!(fs::read_dir(&tmp).unwrap().next().is_none());
     assert!(stdout(project.run(&["show", &id], "")).contains("[pending]"));
+}
+
+#[test]
+fn rebase_requires_git_and_leaves_the_target_and_proposal_unchanged_when_missing() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Build.\n\nTest.\n");
+    let id = project.task("missing-git");
+    project.proposal(
+        &id,
+        "AGENTS.md",
+        "Build.\n\nTest locally.\n",
+        "Test locally",
+    );
+    let current = "Build locally.\n\nTest.\n";
+    project.write("AGENTS.md", current);
+    let record = project.path(&format!(".ark/proposals/{id}/proposal.json"));
+    let before = fs::read(&record).unwrap();
+    let tmp = project.path("tmp");
+    fs::create_dir(&tmp).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ark"))
+            .args(args)
+            .current_dir(project.0.path())
+            .env("PATH", &tmp)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap()
+    };
+    let error = stderr(run(&["rebase", &id]));
+    assert!(error.contains("ark rebase needs git"), "{error}");
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert_eq!(project.read("AGENTS.md"), current);
+    assert!(fs::read_dir(&tmp).unwrap().next().is_none());
+    assert!(stdout(run(&["show", &id])).contains("[pending]"));
+}
+
+#[test]
+fn rebase_reports_git_errors_separately_from_conflicts() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Base.\n");
+    let id = project.task("git-error");
+    project.proposal(&id, "AGENTS.md", "Agent.\n", "Agent version");
+    let current = "Binary\0content\n";
+    project.write("AGENTS.md", current);
+    let record = project.path(&format!(".ark/proposals/{id}/proposal.json"));
+    let before = fs::read(&record).unwrap();
+
+    let error = stderr(project.run(&["rebase", &id], ""));
+    assert!(error.contains("git merge-file failed"), "{error}");
+    assert!(error.contains("Cannot merge binary files"), "{error}");
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert_eq!(project.read("AGENTS.md"), current);
 }
 
 #[test]

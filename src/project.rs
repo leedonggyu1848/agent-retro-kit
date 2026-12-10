@@ -11,6 +11,99 @@ use crate::diagnostics;
 use crate::files::{Directory, Snapshot};
 use crate::install::{Agent, is_configured};
 
+/// Configuration directory that holds skill subdirectories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillConfigDir {
+    Agents,
+    Claude,
+}
+
+impl SkillConfigDir {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => ".agents",
+            Self::Claude => ".claude",
+        }
+    }
+
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Self::Claude)
+    }
+}
+
+/// Structural classification of an instruction target path relative to the project root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetPath<'a> {
+    Root {
+        file: &'static str,
+        legacy: bool,
+    },
+    Skill {
+        config: SkillConfigDir,
+        name: &'a OsStr,
+    },
+}
+
+impl<'a> TargetPath<'a> {
+    /// Classifies `path` from its raw components without normalizing leading `./`.
+    /// Callers decide which legacy or new-skill paths are allowed.
+    pub fn parse(path: &'a Path) -> Option<Self> {
+        let mut components = path.components();
+        match (
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+        ) {
+            (Some(Component::Normal(name)), None, _, _, _) => {
+                if name == "AGENTS.md" {
+                    Some(Self::Root {
+                        file: "AGENTS.md",
+                        legacy: false,
+                    })
+                } else if name == "CLAUDE.md" {
+                    Some(Self::Root {
+                        file: "CLAUDE.md",
+                        legacy: true,
+                    })
+                } else if name == "GEMINI.md" {
+                    Some(Self::Root {
+                        file: "GEMINI.md",
+                        legacy: true,
+                    })
+                } else {
+                    None
+                }
+            }
+            (
+                Some(Component::Normal(config)),
+                Some(Component::Normal(skills)),
+                Some(Component::Normal(name)),
+                Some(Component::Normal(file)),
+                None,
+            ) if skills == "skills" && file == "SKILL.md" => {
+                let config = if config == ".agents" {
+                    SkillConfigDir::Agents
+                } else if config == ".claude" {
+                    SkillConfigDir::Claude
+                } else {
+                    return None;
+                };
+                Some(Self::Skill { config, name })
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn is_legacy(self) -> bool {
+        match self {
+            Self::Root { legacy, .. } => legacy,
+            Self::Skill { config, .. } => config.is_legacy(),
+        }
+    }
+}
+
 pub struct Project {
     pub root: Directory,
 }
@@ -76,11 +169,6 @@ impl Project {
 
     pub fn validate_target(path: &Path) -> Result<()> {
         Self::target_parts(path, false).map(|_| ())
-    }
-
-    /// Whether `path` names an instruction file, including the legacy paths.
-    pub fn is_target_path(path: &Path) -> bool {
-        Self::target_parts(path, true).is_ok()
     }
 
     pub fn target(&self, path: &Path) -> Result<(Directory, &'static str)> {
@@ -152,15 +240,11 @@ impl Project {
     }
 
     fn new_skill_name(path: &Path) -> Option<&str> {
-        match path.components().collect::<Vec<_>>().as_slice() {
-            [
-                Component::Normal(config),
-                Component::Normal(skills),
-                Component::Normal(skill),
-                Component::Normal(file),
-            ] if *config == ".agents" && *skills == "skills" && *file == "SKILL.md" => {
-                skill.to_str()
-            }
+        match TargetPath::parse(path) {
+            Some(TargetPath::Skill {
+                config: SkillConfigDir::Agents,
+                name,
+            }) => name.to_str(),
             _ => None,
         }
     }
@@ -203,26 +287,14 @@ impl Project {
     }
 
     fn target_parts(path: &Path, allow_legacy: bool) -> Result<(Vec<&OsStr>, &'static str)> {
-        let parts = path.components().collect::<Vec<_>>();
-        match parts.as_slice() {
-            [Component::Normal(name)] if *name == "AGENTS.md" => Ok((vec![], "AGENTS.md")),
-            [Component::Normal(name)] if allow_legacy && *name == "CLAUDE.md" => {
-                Ok((vec![], "CLAUDE.md"))
-            }
-            [Component::Normal(name)] if allow_legacy && *name == "GEMINI.md" => {
-                Ok((vec![], "GEMINI.md"))
-            }
-            [
-                Component::Normal(config),
-                Component::Normal(skills),
-                Component::Normal(skill),
-                Component::Normal(name),
-            ] if (*config == ".agents" || (allow_legacy && *config == ".claude"))
-                && *skills == "skills"
-                && *name == "SKILL.md" =>
-            {
-                Ok((vec![config, skills, skill], "SKILL.md"))
-            }
+        match TargetPath::parse(path) {
+            Some(target) if allow_legacy || !target.is_legacy() => match target {
+                TargetPath::Root { file, .. } => Ok((vec![], file)),
+                TargetPath::Skill { config, name } => Ok((
+                    vec![OsStr::new(config.as_str()), OsStr::new("skills"), name],
+                    "SKILL.md",
+                )),
+            },
             _ => bail!(
                 "{} is not a supported instruction file path. Use AGENTS.md or .agents/skills/<name>/SKILL.md.",
                 path.display()
@@ -456,5 +528,104 @@ mod tests {
             assert_eq!(is_skill_name(name), valid, "{name}");
         }
         assert!(is_skill_name(&"a".repeat(64)) && !is_skill_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn target_path_parses_root_and_skill_structures_and_preserves_policies() {
+        assert_eq!(
+            TargetPath::parse(Path::new("AGENTS.md")),
+            Some(TargetPath::Root {
+                file: "AGENTS.md",
+                legacy: false,
+            })
+        );
+        assert_eq!(
+            TargetPath::parse(Path::new("CLAUDE.md")),
+            Some(TargetPath::Root {
+                file: "CLAUDE.md",
+                legacy: true,
+            })
+        );
+        assert_eq!(
+            TargetPath::parse(Path::new("GEMINI.md")),
+            Some(TargetPath::Root {
+                file: "GEMINI.md",
+                legacy: true,
+            })
+        );
+        assert_eq!(
+            TargetPath::parse(Path::new(".agents/skills/review/SKILL.md")),
+            Some(TargetPath::Skill {
+                config: SkillConfigDir::Agents,
+                name: OsStr::new("review"),
+            })
+        );
+        assert_eq!(
+            TargetPath::parse(Path::new(".claude/skills/review/SKILL.md")),
+            Some(TargetPath::Skill {
+                config: SkillConfigDir::Claude,
+                name: OsStr::new("review"),
+            })
+        );
+
+        // Leading ./, parent traversal, absolute paths, and unknown roots are rejected.
+        for rejected in [
+            "./AGENTS.md",
+            "./.agents/skills/review/SKILL.md",
+            "../AGENTS.md",
+            "/AGENTS.md",
+            ".agents/skills/../SKILL.md",
+            ".agents/skills/review/notes.md",
+            ".agents/skills/review/SKILL.md/extra",
+            "docs/skills/review/SKILL.md",
+            "README.md",
+        ] {
+            assert_eq!(TargetPath::parse(Path::new(rejected)), None, "{rejected}");
+            assert!(
+                Project::target_parts(Path::new(rejected), true).is_err(),
+                "{rejected}"
+            );
+        }
+
+        // Callers control legacy vs current and new-skill policies.
+        assert!(Project::validate_target(Path::new("AGENTS.md")).is_ok());
+        assert!(Project::validate_target(Path::new(".agents/skills/review/SKILL.md")).is_ok());
+        assert!(Project::validate_target(Path::new("CLAUDE.md")).is_err());
+        assert!(Project::validate_target(Path::new("GEMINI.md")).is_err());
+        assert!(Project::validate_target(Path::new(".claude/skills/review/SKILL.md")).is_err());
+        assert!(Project::target_parts(Path::new("CLAUDE.md"), true).is_ok());
+        assert!(Project::target_parts(Path::new(".claude/skills/review/SKILL.md"), true).is_ok());
+
+        assert_eq!(
+            Project::validate_new_skill(Path::new(".agents/skills/release-check/SKILL.md"))
+                .unwrap(),
+            "release-check"
+        );
+        assert!(Project::validate_new_skill(Path::new(".claude/skills/release/SKILL.md")).is_err());
+        assert!(
+            Project::validate_new_skill(Path::new("./.agents/skills/release/SKILL.md")).is_err()
+        );
+        assert!(Project::validate_new_skill(Path::new("AGENTS.md")).is_err());
+
+        // Existing target parsing preserves non-UTF-8 OsStr skill names, while new skills require UTF-8.
+        let non_utf8_name = OsStr::from_bytes(b"rev\xffiew");
+        let non_utf8_path = Path::new(".agents/skills")
+            .join(non_utf8_name)
+            .join("SKILL.md");
+        assert_eq!(
+            TargetPath::parse(&non_utf8_path),
+            Some(TargetPath::Skill {
+                config: SkillConfigDir::Agents,
+                name: non_utf8_name,
+            })
+        );
+        assert_eq!(
+            Project::target_parts(&non_utf8_path, false).unwrap(),
+            (
+                vec![OsStr::new(".agents"), OsStr::new("skills"), non_utf8_name],
+                "SKILL.md"
+            )
+        );
+        assert!(Project::validate_new_skill(&non_utf8_path).is_err());
     }
 }

@@ -1,4 +1,5 @@
 mod doctor;
+mod edit;
 mod files;
 mod hook;
 mod install;
@@ -64,6 +65,11 @@ enum Command {
     },
     #[command(about = "Apply one pending proposal")]
     Merge {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
+    #[command(about = "Edit the contents a pending proposal would write, without applying it")]
+    Edit {
         /// A proposal ID or a unique prefix of at least 4 characters
         id: String,
     },
@@ -149,6 +155,29 @@ fn run(command: Command) -> Result<ExitCode> {
             let path = store.merge(&project, id)?;
             println!("Merged {id} into {}.", path.display());
         }
+        Command::Edit { id } => {
+            let (id, snapshot) = {
+                let store = proposal_store(&id)?;
+                let id = store.resolve(&id)?;
+                (id, store.edit_snapshot(id)?)
+            };
+            // The store lock is released while the editor is open, so hooks keep running.
+            match edit::edit(&snapshot.path, &snapshot.contents)
+                .with_context(|| format!("proposal {id} is unchanged"))?
+            {
+                None => println!("No changes. Proposal {id} is unchanged."),
+                Some(edited) => {
+                    let saved = proposal_store(&id)
+                        .and_then(|store| store.save_edit(id, &snapshot, edited.contents.clone()));
+                    if let Err(error) = saved {
+                        return Err(error
+                            .context(format!("your edit is kept in {}", edited.file.display())));
+                    }
+                    edited.remove();
+                    println!("Updated {id}. Review it with `ark show {id}`.");
+                }
+            }
+        }
         Command::Reject { id } => {
             let store = proposal_store(&id)?;
             let id = store.resolve(&id)?;
@@ -191,9 +220,10 @@ fn print_list(proposals: &[PendingProposal]) {
 
 fn print_detail(detail: &ProposalDetail) {
     println!(
-        "{} [{}]\n{}\n\n{}",
+        "{} [{}{}]\n{}\n\n{}",
         detail.title,
         detail.status,
+        if detail.edited { ", edited" } else { "" },
         detail.path.display(),
         detail.reason
     );

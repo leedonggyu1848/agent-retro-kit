@@ -1575,3 +1575,223 @@ fn stats_count_proposals_per_target() {
         format!("{HEADER}AGENTS.md\t4\t1\t1\t2\t33%\t67%\n")
     );
 }
+
+impl Project {
+    /// Runs `ark edit` with `script` as `$EDITOR` and a private `TMPDIR` under the project.
+    fn edit(&self, id: &str, script: &str, envs: &[(&str, &str)]) -> Output {
+        let editor = self.path("editor.sh");
+        fs::write(&editor, format!("set -e\n{script}\n")).unwrap();
+        let tmp = self.path("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ark"));
+        command
+            .args(["edit", id])
+            .current_dir(self.0.path())
+            .env_remove("VISUAL")
+            .env("EDITOR", format!("sh {}", editor.display()))
+            .env("TMPDIR", &tmp)
+            .env("ARK", env!("CARGO_BIN_EXE_ark"))
+            .stdin(Stdio::null());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command.output().unwrap()
+    }
+
+    fn temporary_files(&self) -> usize {
+        fs::read_dir(self.path("tmp")).unwrap().count()
+    }
+}
+
+#[test]
+fn edit_updates_one_pending_proposal_and_merge_applies_the_edit() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
+    let edited = project.task("edit-a");
+    let other = project.task("edit-b");
+    let during = project.task("edit-during");
+    project.proposal(&edited, "AGENTS.md", "Run cargo test.\n", "Root");
+    project.proposal(&other, "AGENTS.md", "Run cargo clippy.\n", "Other");
+
+    // The editor receives a file named like the target that holds the proposed contents.
+    // While it is open, an agent drafts and submits another proposal without blocking.
+    let script = r#"
+case "$1" in */AGENTS.md) ;; *) exit 9 ;; esac
+test "$(cat "$1")" = "Run cargo test."
+draft=$("$ARK" draft --task "$DURING" .agents/skills/docs/SKILL.md)
+printf 'Read the docs twice.\n' > "$draft"
+"$ARK" submit "$DURING" --title During --reason "Observed during edit." >/dev/null
+printf 'Run cargo test --locked.\n' > "$1"
+"#;
+    let output = stdout(project.edit(&edited[..8], script, &[("DURING", &during)]));
+    assert_eq!(
+        output,
+        format!("Updated {edited}. Review it with `ark show {edited}`.\n")
+    );
+    assert_eq!(project.temporary_files(), 0);
+    assert!(stdout(project.run(&["show", &during], "")).contains("During [pending]"));
+
+    assert_eq!(
+        stdout(project.run(&["show", &edited], "")),
+        "Root [pending, edited]\nAGENTS.md\n\n\
+         Observed a missing test command during the task.\n\
+         --- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-Run checks.\n+Run cargo test --locked.\n"
+    );
+    let record = read_record(&project.path(&format!(".ark/proposals/{edited}/proposal.json")));
+    assert_eq!(record["contents"], "Run cargo test --locked.\n");
+    assert_eq!(record["submitted_contents"], "Run cargo test.\n");
+    assert!(record["edited_at"].as_u64().unwrap() >= unix_now() - 60);
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+
+    assert_eq!(
+        stdout(project.run(&["merge", &edited], "")),
+        format!("Merged {edited} into AGENTS.md.\n")
+    );
+    assert_eq!(project.read("AGENTS.md"), "Run cargo test --locked.\n");
+    assert!(stdout(project.run(&["show", &other], "")).contains("Other [pending]\n"));
+    assert!(
+        stderr(project.run(&["merge", &other], ""))
+            .contains("changed since the proposal was drafted")
+    );
+    assert!(stdout(project.run(&["list"], "")).contains(&other));
+
+    // A second edit keeps the contents the agent first submitted.
+    let again = project.task("edit-again");
+    project.proposal(&again, "AGENTS.md", "Run cargo fmt.\n", "Again");
+    for text in ["one", "two"] {
+        stdout(project.edit(&again, &format!("printf '{text}\\n' > \"$1\""), &[]));
+    }
+    let record = read_record(&project.path(&format!(".ark/proposals/{again}/proposal.json")));
+    assert_eq!(record["contents"], "two\n");
+    assert_eq!(record["submitted_contents"], "Run cargo fmt.\n");
+}
+
+#[test]
+fn edit_prefers_visual_and_requires_an_editor() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("visual");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Root");
+    let visual = project.path("visual.sh");
+    fs::write(&visual, "printf 'From visual.\\n' > \"$1\"\n").unwrap();
+
+    let visual = format!("sh {}", visual.display());
+    stdout(project.edit(&id, "exit 1", &[("VISUAL", &visual)]));
+    assert_eq!(
+        read_record(&project.path(&format!(".ark/proposals/{id}/proposal.json")))["contents"],
+        "From visual.\n"
+    );
+
+    let record = project.read(&format!(".ark/proposals/{id}/proposal.json"));
+    let output = Command::new(env!("CARGO_BIN_EXE_ark"))
+        .args(["edit", &id])
+        .current_dir(project.0.path())
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .output()
+        .unwrap();
+    assert!(stderr(output).contains("set VISUAL or EDITOR"));
+    assert_eq!(
+        project.read(&format!(".ark/proposals/{id}/proposal.json")),
+        record
+    );
+}
+
+#[test]
+fn edit_leaves_the_proposal_when_the_editor_fails_or_changes_nothing() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("abort");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Root");
+    let path = format!(".ark/proposals/{id}/proposal.json");
+    let record = project.read(&path);
+
+    let error = stderr(project.edit(&id, "printf 'Half done.\\n' > \"$1\"\nexit 1", &[]));
+    assert!(
+        error.contains(&format!("proposal {id} is unchanged")),
+        "{error}"
+    );
+    assert!(error.contains("exited with"), "{error}");
+    assert_eq!(
+        stdout(project.edit(&id, "touch \"$1\"", &[])),
+        format!("No changes. Proposal {id} is unchanged.\n")
+    );
+    assert!(
+        stderr(project.edit(&id, "printf 'Run checks.\\n' > \"$1\"", &[]))
+            .contains(&format!("Reject proposal {id} instead"))
+    );
+    assert_eq!(project.read(&path), record);
+    // Only the rejected edit that matches the original file is kept for the person.
+    assert_eq!(project.temporary_files(), 1);
+}
+
+#[test]
+fn edit_refuses_proposals_that_are_not_pending() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let marker = project.path("editor-ran");
+    let script = format!("touch {}", marker.display());
+
+    let merged = project.task("merged");
+    project.proposal(&merged, "AGENTS.md", "Run cargo test.\n", "Merged");
+    stdout(project.run(&["merge", &merged], ""));
+    let rejected = project.task("rejected");
+    project.proposal(&rejected, "AGENTS.md", "Run cargo fmt.\n", "Rejected");
+    stdout(project.run(&["reject", &rejected], ""));
+    let applying = project.task("applying");
+    project.proposal(&applying, "AGENTS.md", "Run cargo clippy.\n", "Applying");
+    set_record(&project, &applying, |record| {
+        record["status"] = json!("applying")
+    });
+    let legacy = project.task("legacy");
+    project.proposal(&legacy, "AGENTS.md", "Run cargo doc.\n", "Legacy");
+    set_record(&project, &legacy, |record| {
+        record["path"] = json!("CLAUDE.md")
+    });
+    let draft = project.task("draft");
+    stdout(project.run(&["draft", "--task", &draft, "AGENTS.md"], ""));
+
+    for (id, message) in [
+        (&merged, "is not pending"),
+        (&rejected, "is not pending"),
+        (&applying, "is being applied and cannot be edited"),
+        (&legacy, "cannot be applied, so it cannot be edited"),
+        (&draft, "is not pending"),
+    ] {
+        let path = format!(".ark/proposals/{id}/proposal.json");
+        let record = project.read(&path);
+        let error = stderr(project.edit(id, &script, &[]));
+        assert!(error.contains(message), "{error}");
+        assert_eq!(project.read(&path), record);
+    }
+    assert!(!marker.exists());
+    assert_eq!(project.read("AGENTS.md"), "Run cargo test.\n");
+}
+
+#[test]
+fn edit_keeps_the_text_when_the_proposal_changes_during_editing() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("race");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Root");
+
+    let script = format!("\"$ARK\" reject {id} >/dev/null\nprintf 'Mine.\\n' > \"$1\"");
+    let error = stderr(project.edit(&id, &script, &[]));
+    assert!(
+        error.contains("changed while it was being edited"),
+        "{error}"
+    );
+    let kept = error
+        .split_once("your edit is kept in ")
+        .unwrap()
+        .1
+        .split(": ")
+        .next()
+        .unwrap();
+    assert_eq!(fs::read_to_string(kept).unwrap(), "Mine.\n");
+    let record = read_record(&project.path(&format!(".ark/proposals/{id}/proposal.json")));
+    assert_eq!(record["status"], "rejected");
+    assert_eq!(record["contents"], "Run cargo test.\n");
+    assert!(record.get("edited_at").is_none());
+}

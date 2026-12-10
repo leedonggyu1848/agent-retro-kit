@@ -1,6 +1,8 @@
 use anyhow::{Result, anyhow, bail, ensure};
+use rustix::fs::FileType;
 use serde::Serialize;
 
+use crate::files::Directory;
 use crate::project::Project;
 
 const SKILL_FILE: &str = "SKILL.md";
@@ -14,39 +16,60 @@ pub(super) struct Skill {
     error: Option<String>,
 }
 
-pub(super) fn list(project: &Project) -> Result<Vec<Skill>> {
+pub(super) fn list(project: &Project) -> Vec<Skill> {
     let mut skills = Vec::new();
     for config in [".agents", ".claude"] {
-        let Some(config_dir) = project.root.child(config, false)? else {
-            continue;
-        };
-        let Some(skills_dir) = config_dir.child("skills", false)? else {
-            continue;
-        };
-        for name in skills_dir.names()? {
-            if name == "." || name == ".." {
-                continue;
-            }
-            let Ok(Some(directory)) = skills_dir.child(&name, false) else {
-                continue;
-            };
-            let mut skill = Skill {
-                path: format!("{config}/skills/{name}/{SKILL_FILE}"),
+        if let Err(error) = scan_root(&project.root, config, &mut skills) {
+            skills.push(Skill {
+                path: format!("{config}/skills"),
+                error: Some(format!("{error:#}")),
                 ..Skill::default()
-            };
-            match directory.read(SKILL_FILE) {
-                Ok(Some(file)) => match String::from_utf8(file.contents) {
-                    Ok(contents) => skill.parse(contents),
-                    Err(_) => skill.error = Some("SKILL.md is not UTF-8".to_owned()),
-                },
-                Ok(None) => continue,
-                Err(error) => skill.error = Some(error.to_string()),
-            }
-            skills.push(skill);
+            });
         }
     }
     skills.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-    Ok(skills)
+    skills
+}
+
+fn scan_root(root: &Directory, config: &str, skills: &mut Vec<Skill>) -> Result<()> {
+    let Some(config_dir) = root.child(config, false)? else {
+        return Ok(());
+    };
+    let Some(skills_dir) = config_dir.child("skills", false)? else {
+        return Ok(());
+    };
+    for name in skills_dir.names()? {
+        if name == "." || name == ".." {
+            continue;
+        }
+        let mut skill = Skill {
+            path: format!("{config}/skills/{name}/{SKILL_FILE}"),
+            ..Skill::default()
+        };
+        let file = skills_dir.child(&name, false).and_then(|directory| {
+            directory.map_or(Ok(None), |directory| directory.read(SKILL_FILE))
+        });
+        match file {
+            Ok(Some(file)) => match String::from_utf8(file.contents) {
+                Ok(contents) => skill.parse(contents),
+                Err(_) => skill.error = Some("SKILL.md is not UTF-8".to_owned()),
+            },
+            Ok(None) => continue,
+            Err(error) => {
+                if skills_dir.entry_type(&name).is_ok_and(|kind| {
+                    !matches!(
+                        kind,
+                        FileType::Directory | FileType::Symlink | FileType::Unknown
+                    )
+                }) {
+                    continue;
+                }
+                skill.error = Some(format!("{error:#}"));
+            }
+        }
+        skills.push(skill);
+    }
+    Ok(())
 }
 
 impl Skill {
@@ -93,9 +116,14 @@ fn frontmatter(contents: &str) -> Result<(&str, &str)> {
 fn metadata(header: &str) -> Result<(String, String)> {
     let mut name = None;
     let mut description = None;
+    let mut ignored_indent = None;
     for (index, line) in header.lines().enumerate() {
+        let indentation = line.len() - line.trim_start().len();
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty()
+            || line.starts_with('#')
+            || ignored_indent.is_some_and(|indent| indentation > indent)
+        {
             continue;
         }
         let (key, value) = line
@@ -106,8 +134,12 @@ fn metadata(header: &str) -> Result<(String, String)> {
         let field = match key {
             "name" => &mut name,
             "description" => &mut description,
-            _ => continue,
+            _ => {
+                ignored_indent = Some(indentation);
+                continue;
+            }
         };
+        ignored_indent = None;
         ensure!(field.is_none(), "Duplicate frontmatter field {key}");
         *field = Some(
             scalar(value)

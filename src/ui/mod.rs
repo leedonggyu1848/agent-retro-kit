@@ -92,13 +92,11 @@ impl Guard {
                 if !token.is_some_and(|token| self.valid_token(token)) {
                     return json_reply(403, json!({"error": "missing or invalid token"}));
                 }
-                let result = if path == "/api/skills" {
-                    skills::list(project).map(|skills| json!({ "skills": skills }))
-                } else {
-                    Store::list(project).map(|proposals| json!({ "proposals": proposals }))
-                };
-                match result {
-                    Ok(data) => json_reply(200, data),
+                if path == "/api/skills" {
+                    return json_reply(200, json!({ "skills": skills::list(project) }));
+                }
+                match Store::list(project) {
+                    Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),
                     Err(error) => {
                         eprintln!("ark: {path}: {error:#}");
                         json_reply(500, json!({ "error": format!("{error:#}") }))

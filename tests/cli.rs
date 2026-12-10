@@ -1310,6 +1310,13 @@ impl Ui {
     fn api(&self, headers: &[(&str, String)]) -> (u16, String) {
         self.get("/api/proposals", headers)
     }
+
+    fn skills(&self) -> Vec<Value> {
+        let (status, body) = self.get("/api/skills", &[("X-Ark-Token", self.token.clone())]);
+        assert_eq!(status, 200, "{body}");
+        let data: Value = serde_json::from_str(&body).unwrap();
+        data["skills"].as_array().unwrap().clone()
+    }
 }
 
 impl Drop for Ui {
@@ -1369,12 +1376,7 @@ fn ui_lists_project_skills_and_reports_frontmatter_errors() {
     let project = Project::new();
     stdout(project.run(&["init"], "y\n"));
     let ui = Ui::start(&project);
-    let get_skills = || {
-        let (status, body) = ui.get("/api/skills", &[("X-Ark-Token", ui.token.clone())]);
-        assert_eq!(status, 200);
-        serde_json::from_str::<Value>(&body).unwrap()
-    };
-    assert_eq!(get_skills(), json!({ "skills": [] }));
+    assert!(ui.skills().is_empty());
 
     let script_like_body = "# Review\r\n\r\n<script>example</script>\r\n";
     project.write(
@@ -1398,12 +1400,7 @@ fn ui_lists_project_skills_and_reports_frontmatter_errors() {
     );
     project.write(".agents/skills/ignore/notes.md", "Not a skill.\n");
 
-    let external = Project::new();
-    external.write("SKILL.md", "External contents.\n");
-    symlink(external.0.path(), project.path(".agents/skills/link")).unwrap();
-
-    let data = get_skills();
-    let skills = data["skills"].as_array().unwrap();
+    let skills = ui.skills();
     assert_eq!(skills.len(), 5);
     assert_eq!(skills[0]["path"], ".agents/skills/malformed/SKILL.md");
     assert_eq!(
@@ -1436,6 +1433,59 @@ fn ui_lists_project_skills_and_reports_frontmatter_errors() {
             "error": null,
         })
     );
+}
+
+#[test]
+fn ui_reports_a_symlinked_skills_root_alongside_readable_skills() {
+    let project = Project::new();
+    stdout(project.run(&["init"], "y\n"));
+    project.write(
+        ".agents/skills/review/SKILL.md",
+        "---\nname: review\ndescription: Review code.\n---\nReview notes.\n",
+    );
+    symlink("../.agents/skills", project.path(".claude/skills")).unwrap();
+
+    let skills = Ui::start(&project).skills();
+    assert_eq!(skills.len(), 2, "{skills:?}");
+    assert_eq!(skills[0]["path"], ".agents/skills/review/SKILL.md");
+    assert_eq!(skills[0]["name"], "review");
+    assert_eq!(skills[1]["path"], ".claude/skills");
+    assert!(skills[1]["error"].is_string());
+    assert_eq!(skills[1]["body"], "");
+}
+
+#[test]
+fn ui_reports_a_symlinked_skill_folder_without_reading_its_target() {
+    let project = Project::new();
+    stdout(project.run(&["init"], "y\n"));
+    project.write(".agents/skills/.gitkeep", "");
+
+    let external = Project::new();
+    external.write("SKILL.md", "External contents.\n");
+    symlink(external.0.path(), project.path(".agents/skills/link")).unwrap();
+
+    let skills = Ui::start(&project).skills();
+    assert_eq!(skills.len(), 1, "{skills:?}");
+    assert_eq!(skills[0]["path"], ".agents/skills/link/SKILL.md");
+    assert!(skills[0]["error"].is_string());
+    assert_eq!(skills[0]["body"], "");
+}
+
+#[test]
+fn ui_ignores_continuation_lines_for_other_frontmatter_keys() {
+    let project = Project::new();
+    stdout(project.run(&["init"], "y\n"));
+    project.write(
+        ".agents/skills/review/SKILL.md",
+        "---\nname: review\nallowed-tools:\n  - Bash\nmetadata:\n  name: nested name\n  description: nested description\ndescription: Review code.\n---\nReview notes.\n",
+    );
+
+    let skills = Ui::start(&project).skills();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0]["error"], Value::Null);
+    assert_eq!(skills[0]["name"], "review");
+    assert_eq!(skills[0]["description"], "Review code.");
+    assert_eq!(skills[0]["body"], "Review notes.\n");
 }
 
 #[test]

@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,8 @@ const TASK_DIRECTORY: &str = "tasks";
 const PROPOSAL_DIRECTORY: &str = "proposals";
 const RECORD: &str = "proposal.json";
 const EDIT: &str = "edit.md";
+/// The shortest proposal ID prefix that commands accept, as in git.
+pub const MIN_ID_PREFIX: usize = 4;
 
 pub struct Store {
     directory: Directory,
@@ -59,6 +63,10 @@ enum State {
     Draft,
     Submitted {
         status: Status,
+        /// Unix seconds when the proposal was merged or rejected. Records written before
+        /// this field existed omit it, so it stays unknown for them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        processed_at: Option<u64>,
         #[serde(flatten)]
         change: Change,
     },
@@ -101,6 +109,24 @@ pub struct ProposalDetail {
     pub path: PathBuf,
     pub reason: String,
     pub diff: String,
+}
+
+/// A merged or rejected proposal.
+pub struct ProcessedProposal {
+    pub id: Uuid,
+    pub title: String,
+    pub path: PathBuf,
+    pub merged: bool,
+    /// Unix seconds, or `None` for records processed before ark recorded the time.
+    pub processed_at: Option<u64>,
+}
+
+/// Submitted proposal counts for one target file.
+#[derive(Default)]
+pub struct TargetStats {
+    pub pending: usize,
+    pub merged: usize,
+    pub rejected: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +178,7 @@ pub fn inspect_proposals(project: &Project, state: Option<&Directory>) -> Result
             State::Submitted {
                 status: Status::Applying,
                 change,
+                ..
             } => {
                 let recovery_conflict = match project.recovery_target(&record.proposal.path) {
                     Ok((target_dir, _)) => target_dir
@@ -285,6 +312,7 @@ impl Store {
 
         record.proposal.state = State::Submitted {
             status: Status::Pending,
+            processed_at: None,
             change: Change {
                 title,
                 reason,
@@ -318,6 +346,7 @@ impl Store {
             if let State::Submitted {
                 status: Status::Pending | Status::Applying,
                 change,
+                ..
             } = record.proposal.state
             {
                 pending.push(PendingProposal {
@@ -330,9 +359,90 @@ impl Store {
         Ok(pending)
     }
 
+    /// Returns merged and rejected proposals in the order they were processed. Proposals
+    /// without a recorded time come first, because they predate the field. Ties keep ID order.
+    pub fn history(project: &Project, target: Option<&Path>) -> Result<Vec<ProcessedProposal>> {
+        let mut processed = Vec::new();
+        for (id, proposal) in Self::submitted(project, target)? {
+            let State::Submitted {
+                status,
+                processed_at,
+                change,
+            } = proposal.state
+            else {
+                continue;
+            };
+            let merged = match status {
+                Status::Merged => true,
+                Status::Rejected => false,
+                Status::Pending | Status::Applying => continue,
+            };
+            processed.push(ProcessedProposal {
+                id,
+                title: change.title,
+                path: proposal.path,
+                merged,
+                processed_at,
+            });
+        }
+        processed.sort_by_key(|proposal| proposal.processed_at);
+        Ok(processed)
+    }
+
+    /// Counts submitted proposals by status for each target file, ordered by path.
+    pub fn stats(
+        project: &Project,
+        target: Option<&Path>,
+    ) -> Result<BTreeMap<PathBuf, TargetStats>> {
+        let mut stats = BTreeMap::<PathBuf, TargetStats>::new();
+        for (_, proposal) in Self::submitted(project, target)? {
+            let State::Submitted { status, .. } = proposal.state else {
+                continue;
+            };
+            let counts = stats.entry(proposal.path).or_default();
+            match status {
+                Status::Pending | Status::Applying => counts.pending += 1,
+                Status::Merged => counts.merged += 1,
+                Status::Rejected => counts.rejected += 1,
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Reads every submitted proposal, optionally only those for `target`, ordered by ID.
+    /// The lock is released before returning, and no record is rewritten.
+    fn submitted(project: &Project, target: Option<&Path>) -> Result<Vec<(Uuid, Proposal)>> {
+        let Some(store) = Self::existing(project)? else {
+            return Ok(Vec::new());
+        };
+        let Some(proposals) = store.directory.child(PROPOSAL_DIRECTORY, false)? else {
+            return Ok(Vec::new());
+        };
+        let target = target.map(normalize_target);
+        let mut submitted = Vec::new();
+        for id in proposal_ids(&proposals)? {
+            let Some(directory) = proposals.child(id.to_string(), false)? else {
+                continue;
+            };
+            let Some(record) = Record::read(&directory)? else {
+                continue;
+            };
+            let proposal = record.proposal;
+            if matches!(proposal.state, State::Draft)
+                || target
+                    .as_ref()
+                    .is_some_and(|target| *target != normalize_target(&proposal.path))
+            {
+                continue;
+            }
+            submitted.push((id, proposal));
+        }
+        Ok(submitted)
+    }
+
     pub fn show(&self, id: Uuid) -> Result<ProposalDetail> {
         let Record { proposal, .. } = self.record(id)?;
-        let State::Submitted { status, change } = proposal.state else {
+        let State::Submitted { status, change, .. } = proposal.state else {
             bail!("proposal {id} has not been submitted");
         };
         let path = proposal.path.to_string_lossy();
@@ -406,6 +516,41 @@ impl Store {
         Ok(())
     }
 
+    /// Resolves a full proposal ID or a unique case-insensitive prefix of at least
+    /// [`MIN_ID_PREFIX`] characters. Fails instead of choosing when several proposals match.
+    pub fn resolve(&self, input: &str) -> Result<Uuid> {
+        if let Ok(id) = Uuid::parse_str(input) {
+            return Ok(id);
+        }
+        ensure!(
+            input.chars().count() >= MIN_ID_PREFIX,
+            "proposal ID prefix {input} is too short. Enter at least {MIN_ID_PREFIX} characters."
+        );
+        let prefix = input.to_ascii_lowercase();
+        let ids = match self.directory.child(PROPOSAL_DIRECTORY, false)? {
+            Some(proposals) => proposal_ids(&proposals)?,
+            None => Vec::new(),
+        };
+        let mut matches = ids
+            .into_iter()
+            .filter(|id| id.to_string().starts_with(&prefix));
+        match (matches.next(), matches.next()) {
+            (None, _) => bail!("proposal {input} does not exist"),
+            (Some(id), None) => Ok(id),
+            (Some(first), Some(second)) => {
+                let candidates = [first, second]
+                    .into_iter()
+                    .chain(matches)
+                    .map(|id| format!("\n  {id}"))
+                    .collect::<String>();
+                bail!(
+                    "proposal ID prefix {input} matches several proposals. \
+                     Enter more characters:{candidates}"
+                )
+            }
+        }
+    }
+
     fn record(&self, id: Uuid) -> Result<Record> {
         let name = id.to_string();
         let missing = || format!("proposal {id} does not exist");
@@ -455,16 +600,25 @@ impl Record {
             State::Submitted {
                 status: status @ (Status::Pending | Status::Applying),
                 change,
+                ..
             } => Ok((*status, change)),
             _ => bail!("proposal {id} is not pending"),
         }
     }
 
     fn set_status(&mut self, next: Status) -> Result<()> {
-        let State::Submitted { status, .. } = &mut self.proposal.state else {
+        let State::Submitted {
+            status,
+            processed_at,
+            ..
+        } = &mut self.proposal.state
+        else {
             bail!("proposal has not been submitted");
         };
         *status = next;
+        if matches!(next, Status::Merged | Status::Rejected) {
+            *processed_at = Some(unix_now());
+        }
         self.save()
     }
 
@@ -472,6 +626,41 @@ impl Record {
         self.set_status(Status::Merged)?;
         Ok(self.proposal.path.clone())
     }
+}
+
+/// Compares target paths written as `AGENTS.md` and `./AGENTS.md` as the same file.
+fn normalize_target(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Formats Unix seconds as an RFC 3339 UTC time such as `2026-12-10T03:04:05Z`.
+pub fn format_utc(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let time = seconds % 86_400;
+    // Civil-from-days conversion by Howard Hinnant, valid for dates after 1970.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3_600,
+        time % 3_600 / 60,
+        time % 60
+    )
 }
 
 impl std::fmt::Display for Status {
@@ -489,6 +678,13 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn format_utc_writes_rfc3339() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_utc(1_796_871_845), "2026-12-10T03:04:05Z");
+    }
 
     #[test]
     fn interrupted_exchange_keeps_the_proposal_pending_until_recovery() {
@@ -521,6 +717,7 @@ mod tests {
                 base: "basis".to_owned(),
                 state: State::Submitted {
                     status: Status::Applying,
+                    processed_at: None,
                     change: Change {
                         title: "Title".to_owned(),
                         reason: "Reason".to_owned(),

@@ -8,7 +8,9 @@ mod retro;
 mod turn;
 mod ui;
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
@@ -17,7 +19,9 @@ use uuid::Uuid;
 
 use crate::install::{Agent, HookEvent};
 use crate::project::Project;
-use crate::proposals::{PendingProposal, ProposalDetail, Store};
+use crate::proposals::{
+    PendingProposal, ProcessedProposal, ProposalDetail, Store, TargetStats, format_utc,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Review coding agent retrospective proposals")]
@@ -54,11 +58,32 @@ enum Command {
     #[command(about = "List pending proposals")]
     List,
     #[command(about = "Show a proposal and its diff")]
-    Show { id: Uuid },
+    Show {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
     #[command(about = "Apply one pending proposal")]
-    Merge { id: Uuid },
+    Merge {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
     #[command(about = "Reject one pending proposal")]
-    Reject { id: Uuid },
+    Reject {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
+    #[command(about = "List merged and rejected proposals in the order they were processed")]
+    History {
+        /// Only show proposals for this target file, as shown by `ark list`
+        #[arg(long, value_name = "PATH")]
+        target: Option<PathBuf>,
+    },
+    #[command(about = "Count proposals and their merge and reject rates per target file")]
+    Stats {
+        /// Only count proposals for this target file, as shown by `ark list`
+        #[arg(long, value_name = "PATH")]
+        target: Option<PathBuf>,
+    },
     #[command(about = "Serve a local page that lists pending proposals")]
     Ui {
         /// Listen on this port of 127.0.0.1. Defaults to a free port chosen by the OS.
@@ -104,7 +129,7 @@ fn run(command: Command) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let project = Project::current()?;
-    let proposal_store = |id| {
+    let proposal_store = |id: &dyn Display| {
         Store::existing(&project)?
             .with_context(|| format!("no retrospective state for {id} in this project"))
     };
@@ -114,18 +139,37 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Doctor => return doctor::run(&project),
         Command::Retro { task_key } => retro::print(&project, task_key)?,
         Command::List => print_list(&Store::list(&project)?),
-        Command::Show { id } => print_detail(&proposal_store(id)?.show(id)?),
+        Command::Show { id } => {
+            let store = proposal_store(&id)?;
+            print_detail(&store.show(store.resolve(&id)?)?);
+        }
         Command::Merge { id } => {
-            let path = proposal_store(id)?.merge(&project, id)?;
+            let store = proposal_store(&id)?;
+            let id = store.resolve(&id)?;
+            let path = store.merge(&project, id)?;
             println!("Merged {id} into {}.", path.display());
         }
         Command::Reject { id } => {
-            proposal_store(id)?.reject(&project, id)?;
+            let store = proposal_store(&id)?;
+            let id = store.resolve(&id)?;
+            store.reject(&project, id)?;
             println!("Rejected {id}.");
         }
+        Command::History { target } => {
+            print_history(
+                &Store::history(&project, target.as_deref())?,
+                target.as_deref(),
+            );
+        }
+        Command::Stats { target } => {
+            print_stats(
+                &Store::stats(&project, target.as_deref())?,
+                target.as_deref(),
+            );
+        }
         Command::Ui { port } => ui::serve(project, port)?,
-        Command::Draft { task, path } => proposal_store(task)?.draft(&project, task, &path)?,
-        Command::Submit { id, title, reason } => proposal_store(id)?.submit(id, title, reason)?,
+        Command::Draft { task, path } => proposal_store(&task)?.draft(&project, task, &path)?,
+        Command::Submit { id, title, reason } => proposal_store(&id)?.submit(id, title, reason)?,
         Command::Hook { .. } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
@@ -154,4 +198,57 @@ fn print_detail(detail: &ProposalDetail) {
         detail.reason
     );
     print!("{}", detail.diff);
+}
+
+fn print_history(proposals: &[ProcessedProposal], target: Option<&Path>) {
+    if proposals.is_empty() {
+        match target {
+            Some(target) => println!("No processed proposals for {}.", target.display()),
+            None => println!("No processed proposals."),
+        }
+    }
+    for proposal in proposals {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            proposal
+                .processed_at
+                .map_or_else(|| "unknown".to_owned(), format_utc),
+            if proposal.merged {
+                "merged"
+            } else {
+                "rejected"
+            },
+            proposal.id,
+            proposal.title,
+            proposal.path.display()
+        );
+    }
+}
+
+fn print_stats(stats: &BTreeMap<PathBuf, TargetStats>, target: Option<&Path>) {
+    if stats.is_empty() {
+        match target {
+            Some(target) => println!("No submitted proposals for {}.", target.display()),
+            None => println!("No submitted proposals."),
+        }
+        return;
+    }
+    println!("target\ttotal\tpending\tmerged\trejected\tmerge rate\treject rate");
+    for (path, counts) in stats {
+        let processed = counts.merged + counts.rejected;
+        let rate = |count: usize| match processed {
+            0 => "-".to_owned(),
+            _ => format!("{}%", (count * 100 + processed / 2) / processed),
+        };
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            path.display(),
+            counts.pending + processed,
+            counts.pending,
+            counts.merged,
+            counts.rejected,
+            rate(counts.merged),
+            rate(counts.rejected)
+        );
+    }
 }

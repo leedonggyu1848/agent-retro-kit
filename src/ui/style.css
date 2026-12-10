@@ -27,8 +27,36 @@ td:first-child {
   font-size: 0.85em;
 }
 
-.hint {
-  color: #888;
+#review {
+  border: 0;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+}
+
+#proposal-detail {
+  margin-top: 1.5rem;
+  overflow-wrap: anywhere;
+}
+
+#proposal-reason,
+#review-result {
+  white-space: pre-wrap;
+}
+
+#proposal-diff {
+  padding: 0.75rem;
+  background: #8882;
+  overflow-x: auto;
+}
+
+button {
+  font: inherit;
+  text-align: left;
+}
+
+button:enabled {
+  cursor: pointer;
 }
 
 .skills {

@@ -11,12 +11,29 @@
 <body>
 <main>
 <h1>Pending proposals</h1>
-<p id="status">Loading…</p>
+<p id="status" role="status">Loading…</p>
+<p id="review-result" role="status" tabindex="-1"></p>
+<fieldset id="review" aria-label="Proposal review">
 <table id="proposals" hidden>
 <thead><tr><th>ID</th><th>Title</th><th>File</th></tr></thead>
 <tbody></tbody>
 </table>
-<p class="hint">Review a proposal with <code>ark show &lt;ID&gt;</code>, then run <code>ark merge</code> or <code>ark reject</code>.</p>
+<section id="proposal-detail" aria-labelledby="proposal-title" hidden>
+<h2 id="proposal-title" tabindex="-1"></h2>
+<dl>
+<dt>Target</dt><dd><code id="proposal-path"></code></dd>
+<dt>Status</dt><dd id="proposal-state"></dd>
+</dl>
+<h3>Reason</h3>
+<p id="proposal-reason"></p>
+<h3>Diff from the proposal’s base</h3>
+<pre id="proposal-diff"></pre>
+<div id="proposal-actions">
+<button id="merge" type="button">Merge</button>
+<button id="reject" type="button">Reject</button>
+</div>
+</section>
+</fieldset>
 <section class="skills" aria-labelledby="skills-heading">
 <h2 id="skills-heading">Project skills</h2>
 <p id="skills-status" role="status">Loading…</p>

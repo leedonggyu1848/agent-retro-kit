@@ -1,11 +1,20 @@
 "use strict";
 
-async function readApi(path) {
-  const token = new URLSearchParams(location.search).get("token") || "";
-  const response = await fetch(path, {
-    headers: { "X-Ark-Token": token },
-    cache: "no-store",
-  });
+const token = new URLSearchParams(location.search).get("token") || "";
+const review = document.getElementById("review");
+const detail = document.getElementById("proposal-detail");
+const reviewResult = document.getElementById("review-result");
+let selectedId = null;
+
+async function api(path, selection) {
+  const headers = { "X-Ark-Token": token };
+  const options = { headers, cache: "no-store" };
+  if (selection) {
+    headers["Content-Type"] = "application/json";
+    options.method = "POST";
+    options.body = JSON.stringify(selection);
+  }
+  const response = await fetch(path, options);
   const data = await response.json();
   if (!response.ok) {
     throw new Error(data.error || response.statusText);
@@ -18,23 +27,77 @@ async function loadProposals() {
   const table = document.getElementById("proposals");
   const body = table.querySelector("tbody");
   try {
-    const data = await readApi("/api/proposals");
+    const { proposals } = await api("/api/proposals");
     body.replaceChildren();
-    for (const proposal of data.proposals) {
+    for (const proposal of proposals) {
       const row = document.createElement("tr");
-      for (const value of [proposal.id, proposal.title, proposal.path]) {
-        const cell = document.createElement("td");
-        cell.textContent = value;
-        row.append(cell);
-      }
+      const id = row.insertCell();
+      id.textContent = proposal.id;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = proposal.title;
+      button.addEventListener("click", () => showProposal(proposal.id));
+      row.insertCell().append(button);
+      row.insertCell().textContent = proposal.path;
       body.append(row);
     }
-    table.hidden = data.proposals.length === 0;
-    status.textContent =
-      data.proposals.length === 0 ? "No pending proposals." : "";
+    table.hidden = proposals.length === 0;
+    status.textContent = table.hidden ? "No pending proposals." : "";
+    if (!proposals.some((proposal) => proposal.id === selectedId)) {
+      selectedId = null;
+      detail.hidden = true;
+    }
   } catch (error) {
     table.hidden = true;
     status.textContent = `Could not load proposals: ${error.message}`;
+  }
+}
+
+async function showProposal(id) {
+  review.disabled = true;
+  detail.hidden = true;
+  selectedId = null;
+  reviewResult.textContent = "Loading proposal…";
+  try {
+    const proposal = await api(`/api/proposals/${encodeURIComponent(id)}`);
+    selectedId = proposal.id;
+    const title = document.getElementById("proposal-title");
+    title.textContent = proposal.title;
+    document.getElementById("proposal-path").textContent = proposal.path;
+    document.getElementById("proposal-state").textContent = proposal.edited
+      ? `${proposal.status}, edited`
+      : proposal.status;
+    document.getElementById("proposal-reason").textContent = proposal.reason;
+    document.getElementById("proposal-diff").textContent = proposal.diff || "No changes.";
+    document.getElementById("proposal-actions").hidden =
+      proposal.status !== "pending" && proposal.status !== "applying";
+    detail.hidden = false;
+    reviewResult.textContent = "";
+    title.focus();
+  } catch (error) {
+    reviewResult.textContent = `Could not load proposal: ${error.message}`;
+  } finally {
+    review.disabled = false;
+  }
+}
+
+async function processProposal(action) {
+  if (selectedId === null) {
+    return;
+  }
+  review.disabled = true;
+  reviewResult.textContent = action === "merge" ? "Merging…" : "Rejecting…";
+  try {
+    const { message } = await api(`/api/proposals/${action}`, { id: selectedId });
+    selectedId = null;
+    detail.hidden = true;
+    reviewResult.textContent = message;
+  } catch (error) {
+    reviewResult.textContent = `Could not ${action} proposal: ${error.message}`;
+  } finally {
+    await loadProposals();
+    review.disabled = false;
+    reviewResult.focus();
   }
 }
 
@@ -61,7 +124,7 @@ async function loadSkills() {
   const status = document.getElementById("skills-status");
   const list = document.getElementById("skills");
   try {
-    const { skills } = await readApi("/api/skills");
+    const { skills } = await api("/api/skills");
     for (const skill of skills) {
       list.append(skillItem(skill));
     }
@@ -73,6 +136,8 @@ async function loadSkills() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("merge").addEventListener("click", () => processProposal("merge"));
+  document.getElementById("reject").addEventListener("click", () => processProposal("reject"));
   loadProposals();
   loadSkills();
 });

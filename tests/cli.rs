@@ -1349,15 +1349,29 @@ impl Ui {
     }
 
     fn get(&self, target: &str, headers: &[(&str, String)]) -> (u16, String) {
+        self.request("GET", target, headers, "")
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &str,
+    ) -> (u16, String) {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        let mut request = format!("GET {target} HTTP/1.1\r\nConnection: close\r\n");
+        let mut request = format!("{method} {target} HTTP/1.1\r\nConnection: close\r\n");
         if !headers.iter().any(|(name, _)| *name == "Host") {
             request.push_str(&format!("Host: 127.0.0.1:{}\r\n", self.port));
         }
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
+        if !body.is_empty() {
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
         request.push_str("\r\n");
+        request.push_str(body);
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
@@ -1368,6 +1382,14 @@ impl Ui {
 
     fn api(&self, headers: &[(&str, String)]) -> (u16, String) {
         self.get("/api/proposals", headers)
+    }
+
+    fn token_header(&self) -> (&'static str, String) {
+        ("X-Ark-Token", self.token.clone())
+    }
+
+    fn origin_header(&self) -> (&'static str, String) {
+        ("Origin", format!("http://127.0.0.1:{}", self.port))
     }
 
     fn skills(&self) -> Vec<Value> {
@@ -1428,6 +1450,213 @@ fn ui_serves_pending_proposals_only_to_its_own_page() {
     assert_eq!(ui.api(&[token(), rebound]).0, 403);
     let own_origin = ("Origin", format!("http://127.0.0.1:{}", ui.port));
     assert_eq!(ui.api(&[token(), own_origin]).0, 200);
+}
+
+#[test]
+fn ui_shows_proposal_details_and_uses_the_same_diff_as_the_cli() {
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    let id = project.task("review-detail");
+    let title = "<em>Document cargo test</em>";
+    let proposed = "Run cargo test.\n<script>example</script>\n";
+    project.proposal(&id, "AGENTS.md", proposed, title);
+    set_record(&project, &id, |record| record["status"] = json!("applying"));
+    let record = format!(".ark/proposals/{id}/proposal.json");
+    let before = project.read(&record);
+    let ui = Ui::start(&project);
+    let path = format!("/api/proposals/{}", &id[..8]);
+    assert_eq!(ui.get(&path, &[]).0, 403);
+
+    let (status, body) = ui.get(&path, &[ui.token_header()]);
+    assert_eq!(status, 200, "{body}");
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    let cli = stdout(project.run(&["show", &id], ""));
+    let diff_start = cli.find("--- a/AGENTS.md").unwrap();
+    assert!(cli.starts_with(&format!("{title} [pending]\n")));
+    assert_eq!(
+        detail,
+        json!({
+            "id": id,
+            "title": title,
+            "path": "AGENTS.md",
+            "reason": "Observed a missing test command during the task.",
+            "status": "pending",
+            "edited": false,
+            "diff": &cli[diff_start..],
+        })
+    );
+    assert!(detail["diff"].as_str().unwrap().contains("+<script>"));
+    assert_eq!(project.read("AGENTS.md"), "Run checks.\n");
+    assert_eq!(project.read(&record), before);
+}
+
+#[test]
+fn ui_merges_one_proposal_refuses_a_stale_merge_and_rejects_the_other() {
+    let project = Project::new();
+    let base = "Run checks.\n";
+    let applied = "Run cargo test.\n";
+    project.write("AGENTS.md", base);
+    let first = project.task("review-merge");
+    let second = project.task("review-other");
+    project.proposal(&first, "AGENTS.md", applied, "Document cargo test");
+    project.proposal(
+        &second,
+        "AGENTS.md",
+        "Run cargo fmt.\n",
+        "Document cargo fmt",
+    );
+    let first_record = project.path(&format!(".ark/proposals/{first}/proposal.json"));
+    let second_record = project.path(&format!(".ark/proposals/{second}/proposal.json"));
+    let second_before = fs::read(&second_record).unwrap();
+    let ui = Ui::start(&project);
+    let post = |action, id: &str| {
+        ui.request(
+            "POST",
+            &format!("/api/proposals/{action}"),
+            &[
+                ui.token_header(),
+                ui.origin_header(),
+                ("Content-Type", "application/json".to_owned()),
+            ],
+            &json!({"id": id}).to_string(),
+        )
+    };
+
+    assert_eq!(project.read("AGENTS.md"), base);
+    assert_eq!(read_record(&first_record)["status"], "pending");
+    assert_eq!(read_record(&second_record)["status"], "pending");
+    let (status, body) = post("merge", &first[..8]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["message"],
+        format!("Merged {first} into AGENTS.md.")
+    );
+    assert_eq!(project.read("AGENTS.md"), applied);
+    let merged = read_record(&first_record);
+    assert_eq!(merged["status"], "merged");
+    assert!(merged["processed_at"].is_u64());
+    assert_eq!(fs::read(&second_record).unwrap(), second_before);
+    let (_, body) = ui.api(&[ui.token_header()]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"proposals": [{"id": second, "title": "Document cargo fmt", "path": "AGENTS.md"}]})
+    );
+
+    let (status, body) = post("merge", &second);
+    assert_eq!(status, 409, "{body}");
+    let data: Value = serde_json::from_str(&body).unwrap();
+    let error = data["error"].as_str().unwrap();
+    assert!(
+        error.contains("changed since the proposal was drafted"),
+        "{error}"
+    );
+    assert!(error.contains(&format!("ark rebase {second}")), "{error}");
+    assert_eq!(project.read("AGENTS.md"), applied);
+    assert_eq!(fs::read(&second_record).unwrap(), second_before);
+
+    let (status, body) = post("reject", &second);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["message"],
+        format!("Rejected {second}.")
+    );
+    assert_eq!(project.read("AGENTS.md"), applied);
+    assert_eq!(read_record(&first_record), merged);
+    let rejected = read_record(&second_record);
+    assert_eq!(rejected["status"], "rejected");
+    assert!(rejected["processed_at"].is_u64());
+    let (status, body) = ui.api(&[ui.token_header()]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"proposals": []})
+    );
+}
+
+#[test]
+fn ui_refuses_mutations_without_a_same_origin_json_post_and_token() {
+    let project = Project::new();
+    let base = "Run checks.\n";
+    project.write("AGENTS.md", base);
+    let id = project.task("review-untrusted");
+    project.proposal(&id, "AGENTS.md", "Run cargo test.\n", "Document cargo test");
+    let record = format!(".ark/proposals/{id}/proposal.json");
+    let before = project.read(&record);
+    let ui = Ui::start(&project);
+    let json_type = || ("Content-Type", "application/json".to_owned());
+    let body = json!({"id": id}).to_string();
+    let extra_path = json!({"id": id, "path": "AGENTS.md"}).to_string();
+    let foreign = ("Origin", "http://evil.example".to_owned());
+    let other_loopback = ("Origin", format!("http://localhost:{}", ui.port));
+    let rebound = ("Host", format!("evil.example:{}", ui.port));
+
+    for action in ["merge", "reject"] {
+        let path = format!("/api/proposals/{action}");
+        let check = |method, headers: &[(&str, String)], body, expected| {
+            let (status, response) = ui.request(method, &path, headers, body);
+            assert_eq!(status, expected, "{method} {path}: {response}");
+            assert_eq!(project.read("AGENTS.md"), base);
+            assert_eq!(project.read(&record), before);
+        };
+        check("POST", &[ui.origin_header(), json_type()], &body, 403);
+        check("POST", &[ui.token_header(), json_type()], &body, 403);
+        for origin in [foreign.clone(), other_loopback.clone()] {
+            check(
+                "POST",
+                &[ui.token_header(), origin, json_type()],
+                &body,
+                403,
+            );
+        }
+        check(
+            "POST",
+            &[
+                ui.token_header(),
+                ui.origin_header(),
+                foreign.clone(),
+                json_type(),
+            ],
+            &body,
+            403,
+        );
+        check(
+            "POST",
+            &[
+                ui.token_header(),
+                ui.origin_header(),
+                rebound.clone(),
+                json_type(),
+            ],
+            &body,
+            403,
+        );
+        check(
+            "POST",
+            &[
+                ("X-Ark-Token", "wrong".to_owned()),
+                ui.origin_header(),
+                json_type(),
+            ],
+            &body,
+            403,
+        );
+        check("POST", &[ui.token_header(), ui.origin_header()], &body, 415);
+        check(
+            "POST",
+            &[
+                ui.token_header(),
+                ui.origin_header(),
+                ("Content-Type", "text/plain".to_owned()),
+            ],
+            &body,
+            415,
+        );
+        let valid_headers = [ui.token_header(), ui.origin_header(), json_type()];
+        check("POST", &valid_headers, "{", 400);
+        check("POST", &valid_headers, &extra_path, 400);
+        check("GET", &valid_headers, &body, 405);
+        check("OPTIONS", &[ui.origin_header()], "", 405);
+    }
 }
 
 #[test]

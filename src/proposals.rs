@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::diagnostics;
 use crate::files::Directory;
-use crate::project::{Project, check_new_skill, new_skill_template, text_file};
+use crate::project::{Project, TargetPath, check_new_skill, new_skill_template, text_file};
 use crate::rebase;
 
 pub const STATE_DIRECTORY: &str = ".ark";
@@ -926,23 +926,16 @@ pub fn target_matches(filter: &Path, path: &Path) -> bool {
     if filter == path {
         return true;
     }
-    if Project::is_target_path(&filter) {
+    if TargetPath::parse(&filter).is_some() {
         return false;
     }
-    let [Component::Normal(skill)] = filter.components().collect::<Vec<_>>()[..] else {
+    let mut components = filter.components();
+    let (Some(Component::Normal(skill)), None) = (components.next(), components.next()) else {
         return false;
     };
     matches!(
-        path.components().collect::<Vec<_>>()[..],
-        [
-            Component::Normal(config),
-            Component::Normal(skills),
-            Component::Normal(name),
-            Component::Normal(file),
-        ] if (config == ".agents" || config == ".claude")
-            && skills == "skills"
-            && name == skill
-            && file == "SKILL.md"
+        TargetPath::parse(&path),
+        Some(TargetPath::Skill { name, .. }) if name == skill
     )
 }
 
@@ -1011,7 +1004,9 @@ impl std::fmt::Display for Status {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
 
     use super::*;
 
@@ -1041,7 +1036,9 @@ mod tests {
         // A file name that is itself a target is not also a skill name.
         for (filter, path) in [
             ("AGENTS.md", ".agents/skills/AGENTS.md/SKILL.md"),
+            ("./AGENTS.md", ".agents/skills/AGENTS.md/SKILL.md"),
             ("CLAUDE.md", ".claude/skills/CLAUDE.md/SKILL.md"),
+            ("GEMINI.md", ".agents/skills/GEMINI.md/SKILL.md"),
         ] {
             assert!(
                 !target_matches(Path::new(filter), Path::new(path)),
@@ -1053,6 +1050,13 @@ mod tests {
             Path::new("review"),
             Path::new("docs/skills/review/SKILL.md")
         ));
+        // Skill name comparison keeps OsStr semantics for non-UTF-8 directory names.
+        let non_utf8_name = OsStr::from_bytes(b"rev\xffiew");
+        let non_utf8_skill = Path::new(".agents/skills")
+            .join(non_utf8_name)
+            .join("SKILL.md");
+        assert!(target_matches(Path::new(non_utf8_name), &non_utf8_skill));
+        assert!(!target_matches(Path::new("review"), &non_utf8_skill));
         for filter in ["docs/..", "/AGENTS.md", "..", ".", ""] {
             assert!(check_target_filter(Path::new(filter)).is_err(), "{filter}");
         }

@@ -5,8 +5,9 @@ use tiny_http::Request;
 use uuid::Uuid;
 
 use super::{Reply, header, json_error, json_reply};
+use crate::files::FileChanged;
 use crate::project::Project;
-use crate::proposals::{StaleProposal, Store};
+use crate::proposals::{ProposalError, StaleProposal, Store};
 
 pub(super) enum Action {
     Merge,
@@ -14,20 +15,27 @@ pub(super) enum Action {
 }
 
 pub(super) fn detail(project: &Project, input: &str) -> Reply {
-    with_proposal(project, input, |store, id| match store.show(id) {
-        Ok(detail) => json_reply(
-            200,
-            json!({
-                "id": id,
-                "title": detail.title,
-                "status": detail.status,
-                "path": detail.path,
-                "reason": detail.reason,
-                "diff": detail.diff,
-                "edited": detail.edited
-            }),
-        ),
-        Err(error) => json_error(404, format!("{error:#}")),
+    with_store(project, input, |store| {
+        let result = store
+            .resolve(input)
+            .and_then(|id| store.show(id).map(|detail| (id, detail)));
+        match result {
+            Ok((id, detail)) => json_reply(
+                200,
+                json!({
+                    "id": id,
+                    "title": detail.title,
+                    "status": detail.status,
+                    "path": detail.path,
+                    "reason": detail.reason,
+                    "diff": detail.diff,
+                    "edited": detail.edited,
+                    "submitted_at": detail.submitted_at,
+                    "new_file": detail.new_file
+                }),
+            ),
+            Err(error) => proposal_error(&error),
+        }
     })
 }
 
@@ -62,8 +70,11 @@ pub(super) fn process(project: &Project, request: &mut Request, action: Action) 
             "Expected a JSON object containing only a proposal ID (`id`)",
         );
     };
+    let Ok(id) = Uuid::parse_str(&input) else {
+        return json_error(400, "Proposal ID must be a full UUID");
+    };
 
-    with_proposal(project, &input, |store, id| {
+    with_store(project, &input, |store| {
         let result = match action {
             Action::Merge => store
                 .merge(project, id)
@@ -74,27 +85,36 @@ pub(super) fn process(project: &Project, request: &mut Request, action: Action) 
         };
         match result {
             Ok(message) => json_reply(200, json!({ "message": message })),
-            Err(error) if error.is::<StaleProposal>() => json_error(
+            Err(error) if error.is::<StaleProposal>() => json_reply(
                 409,
-                format!("{error:#} Run `ark rebase {id}` to update it, then review it again."),
+                json!({
+                    "error": format!("{error:#}"),
+                    "hint": format!("Run `ark rebase {id}` to update it, then merge it again.")
+                }),
             ),
-            Err(error) => json_error(409, format!("{error:#}")),
+            Err(error) => proposal_error(&error),
         }
     })
 }
 
-fn with_proposal(
-    project: &Project,
-    input: &str,
-    respond: impl FnOnce(&Store, Uuid) -> Reply,
-) -> Reply {
-    let store = match Store::existing(project) {
-        Ok(Some(store)) => store,
-        Ok(None) => return json_error(404, "Project has no proposal state"),
-        Err(error) => return json_error(500, format!("{error:#}")),
-    };
-    match store.resolve(input) {
-        Ok(id) => respond(&store, id),
-        Err(error) => json_error(400, format!("{error:#}")),
+fn with_store(project: &Project, input: &str, respond: impl FnOnce(&Store) -> Reply) -> Reply {
+    match Store::existing(project) {
+        Ok(Some(store)) => respond(&store),
+        Ok(None) => json_error(
+            404,
+            format!("no retrospective state for {input} in this project"),
+        ),
+        Err(error) => proposal_error(&error),
     }
+}
+
+fn proposal_error(error: &anyhow::Error) -> Reply {
+    let status = match error.downcast_ref::<ProposalError>() {
+        Some(ProposalError::InvalidId(_)) => 400,
+        Some(ProposalError::NotFound(_)) => 404,
+        Some(ProposalError::Conflict(_)) => 409,
+        None if error.is::<FileChanged>() => 409,
+        None => 500,
+    };
+    json_error(status, format!("{error:#}"))
 }

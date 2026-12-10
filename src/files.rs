@@ -20,6 +20,17 @@ pub struct Snapshot {
     metadata: Metadata,
 }
 
+#[derive(Debug)]
+pub struct FileChanged(&'static str);
+
+impl std::fmt::Display for FileChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FileChanged {}
+
 impl Snapshot {
     fn is_staged_file(&self, metadata: &Metadata, contents: &[u8]) -> bool {
         self.metadata.dev() == metadata.dev()
@@ -324,7 +335,7 @@ impl Directory {
                 .map(|snapshot| snapshot.contents.as_slice());
             ensure!(
                 current_contents == expected,
-                "the file changed or was deleted"
+                FileChanged("the file changed or was deleted")
             );
             match (&current, new_mode) {
                 (Some(current), _) => file.set_permissions(current.metadata.permissions())?,
@@ -337,11 +348,14 @@ impl Directory {
             let staged = file.metadata()?;
             let Some(current) = current else {
                 renameat_with(&self.fd, temporary, &self.fd, name, RenameFlags::NOREPLACE)
-                    .map_err(|error| match error {
-                        Errno::EXIST => {
-                            anyhow!("the file was created while the update was in progress")
+                    .map_err(|error| -> anyhow::Error {
+                        match error {
+                            Errno::EXIST => {
+                                FileChanged("the file was created while the update was in progress")
+                                    .into()
+                            }
+                            other => other.into(),
                         }
-                        other => other.into(),
                     })?;
                 remove_temporary = false;
                 if let Err(error) = rustix::fs::fsync(&self.fd)
@@ -382,11 +396,14 @@ impl Directory {
             };
 
             renameat_with(&self.fd, temporary, &self.fd, name, RenameFlags::EXCHANGE).map_err(
-                |error| match error {
-                    Errno::NOENT => {
-                        anyhow!("the file was deleted while the update was in progress")
+                |error| -> anyhow::Error {
+                    match error {
+                        Errno::NOENT => {
+                            FileChanged("the file was deleted while the update was in progress")
+                                .into()
+                        }
+                        other => other.into(),
                     }
-                    other => other.into(),
                 },
             )?;
             remove_temporary = false;
@@ -410,6 +427,8 @@ impl Directory {
                     }
                     Err(error) => error,
                 }
+            } else if displaced.is_ok() {
+                FileChanged("the file changed while the update was in progress").into()
             } else {
                 anyhow!("the file changed while the update was in progress")
             };
@@ -580,6 +599,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("created"));
+        assert!(error.is::<FileChanged>());
         assert_eq!(fs::read(root.join("target")).unwrap(), b"user edit");
         assert!(!root.join("staged").exists());
     }

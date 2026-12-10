@@ -17,9 +17,16 @@ async function api(path, selection) {
   const response = await fetch(path, options);
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data.error || response.statusText);
+    throw new Error([data.error || response.statusText, data.hint].filter(Boolean).join(" "));
   }
   return data;
+}
+
+function submissionTime(seconds) {
+  const date = new Date(seconds * 1000);
+  return seconds == null || Number.isNaN(date.getTime())
+    ? "unknown"
+    : date.toISOString().replace("T", " ").replace(".000Z", "");
 }
 
 async function loadProposals() {
@@ -39,6 +46,7 @@ async function loadProposals() {
       button.addEventListener("click", () => showProposal(proposal.id));
       row.insertCell().append(button);
       row.insertCell().textContent = proposal.path;
+      row.insertCell().textContent = submissionTime(proposal.submitted_at);
       body.append(row);
     }
     table.hidden = proposals.length === 0;
@@ -64,9 +72,11 @@ async function showProposal(id) {
     const title = document.getElementById("proposal-title");
     title.textContent = proposal.title;
     document.getElementById("proposal-path").textContent = proposal.path;
-    document.getElementById("proposal-state").textContent = proposal.edited
-      ? `${proposal.status}, edited`
-      : proposal.status;
+    const state = [proposal.status];
+    if (proposal.new_file) state.push("new file");
+    if (proposal.edited) state.push("edited");
+    document.getElementById("proposal-state").textContent = state.join(", ");
+    document.getElementById("proposal-submitted").textContent = submissionTime(proposal.submitted_at);
     document.getElementById("proposal-reason").textContent = proposal.reason;
     document.getElementById("proposal-diff").textContent = proposal.diff || "No changes.";
     document.getElementById("proposal-actions").hidden =

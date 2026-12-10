@@ -69,6 +69,9 @@ enum State {
     Draft,
     Submitted {
         status: Status,
+        /// Unix seconds when the proposal was submitted. Older records omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submitted_at: Option<u64>,
         /// Unix seconds when the proposal was merged or rejected. Records written before
         /// this field existed omit it, so it stays unknown for them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +124,7 @@ pub struct PendingProposal {
     pub id: Uuid,
     pub title: String,
     pub path: PathBuf,
+    pub submitted_at: Option<u64>,
     /// Whether merging the proposal creates `path`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new_file: bool,
@@ -133,6 +137,7 @@ pub struct ProposalDetail {
     pub path: PathBuf,
     pub reason: String,
     pub diff: String,
+    pub submitted_at: Option<u64>,
     /// Whether a person replaced the submitted contents with `ark edit`.
     pub edited: bool,
     /// Whether merging the proposal creates `path`.
@@ -360,6 +365,7 @@ impl Store {
 
         record.proposal.state = State::Submitted {
             status: Status::Pending,
+            submitted_at: Some(unix_now()),
             processed_at: None,
             change: Change {
                 title,
@@ -400,6 +406,7 @@ impl Store {
             }
             if let State::Submitted {
                 status: Status::Pending | Status::Applying,
+                submitted_at,
                 change,
                 ..
             } = record.proposal.state
@@ -408,6 +415,7 @@ impl Store {
                     id,
                     title: change.title,
                     path: record.proposal.path,
+                    submitted_at,
                     new_file: record.proposal.new_file,
                 });
             }
@@ -424,6 +432,7 @@ impl Store {
                 status,
                 processed_at,
                 change,
+                ..
             } = proposal.state
             else {
                 continue;
@@ -496,8 +505,16 @@ impl Store {
 
     pub fn show(&self, id: Uuid) -> Result<ProposalDetail> {
         let Record { proposal, .. } = self.record(id)?;
-        let State::Submitted { status, change, .. } = proposal.state else {
-            bail!("proposal {id} has not been submitted");
+        let State::Submitted {
+            status,
+            submitted_at,
+            change,
+            ..
+        } = proposal.state
+        else {
+            return Err(
+                ProposalError::Conflict(format!("proposal {id} has not been submitted")).into(),
+            );
         };
         let path = proposal.path.to_string_lossy();
         let old = if proposal.new_file {
@@ -515,6 +532,7 @@ impl Store {
             path: proposal.path,
             reason: change.reason,
             diff,
+            submitted_at,
             edited: change.edited_at.is_some(),
             new_file: proposal.new_file,
         })
@@ -627,10 +645,10 @@ impl Store {
         };
         directory.ensure_no_recovery(id)?;
         let current = directory.read(name)?.with_context(|| {
-            format!(
+            ProposalError::Conflict(format!(
                 "{} was deleted. Proposal {id} is still pending.",
                 directory.path().join(name).display()
-            )
+            ))
         })?;
         if status == Status::Applying && current.contents == change.contents.as_bytes() {
             return record.finish_merge();
@@ -692,7 +710,9 @@ impl Store {
                 current.is_some_and(|file| file.contents == change.contents.as_bytes())
             }) {
                 record.set_status(Status::Merged)?;
-                bail!("proposal {id} was already merged");
+                return Err(
+                    ProposalError::Conflict(format!("proposal {id} was already merged")).into(),
+                );
             }
         }
 
@@ -708,7 +728,9 @@ impl Store {
         }
         ensure!(
             input.chars().count() >= MIN_ID_PREFIX,
-            "proposal ID prefix {input} is too short. Enter at least {MIN_ID_PREFIX} characters."
+            ProposalError::InvalidId(format!(
+                "proposal ID prefix {input} is too short. Enter at least {MIN_ID_PREFIX} characters."
+            ))
         );
         let prefix = input.to_ascii_lowercase();
         let ids = match self.directory.child(PROPOSAL_DIRECTORY, false)? {
@@ -719,7 +741,9 @@ impl Store {
             .into_iter()
             .filter(|id| id.to_string().starts_with(&prefix));
         match (matches.next(), matches.next()) {
-            (None, _) => bail!("proposal {input} does not exist"),
+            (None, _) => {
+                Err(ProposalError::NotFound(format!("proposal {input} does not exist")).into())
+            }
             (Some(id), None) => Ok(id),
             (Some(first), Some(second)) => {
                 let candidates = [first, second]
@@ -727,17 +751,18 @@ impl Store {
                     .chain(matches)
                     .map(|id| format!("\n  {id}"))
                     .collect::<String>();
-                bail!(
+                Err(ProposalError::InvalidId(format!(
                     "proposal ID prefix {input} matches several proposals. \
                      Enter more characters:{candidates}"
-                )
+                ))
+                .into())
             }
         }
     }
 
     fn record(&self, id: Uuid) -> Result<Record> {
         let name = id.to_string();
-        let missing = || format!("proposal {id} does not exist");
+        let missing = || ProposalError::NotFound(format!("proposal {id} does not exist"));
         let proposals = self
             .directory
             .child(PROPOSAL_DIRECTORY, false)?
@@ -759,11 +784,12 @@ impl Proposal {
 
 /// The error for a new-file proposal whose target was created after it was drafted.
 fn created_error(path: &Path, id: Uuid) -> anyhow::Error {
-    anyhow::anyhow!(
+    ProposalError::Conflict(format!(
         "{} was created after proposal {id} was drafted, so the proposal cannot create it. \
          Proposal {id} is still pending. Run `ark reject {id}` to dismiss it.",
         path.display()
-    )
+    ))
+    .into()
 }
 
 impl Record {
@@ -805,7 +831,7 @@ impl Record {
                 change,
                 ..
             } => Ok((*status, change)),
-            _ => bail!("proposal {id} is not pending"),
+            _ => Err(ProposalError::Conflict(format!("proposal {id} is not pending")).into()),
         }
     }
 
@@ -840,6 +866,25 @@ impl Record {
         Ok(self.proposal.path.clone())
     }
 }
+
+#[derive(Debug)]
+pub enum ProposalError {
+    InvalidId(String),
+    NotFound(String),
+    Conflict(String),
+}
+
+impl std::fmt::Display for ProposalError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidId(message) | Self::NotFound(message) | Self::Conflict(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProposalError {}
 
 /// The error `Store::merge` returns when the target changed after the proposal was drafted,
 /// so `ark rebase` can update the proposal.
@@ -1036,6 +1081,7 @@ mod tests {
                 new_file: false,
                 state: State::Submitted {
                     status: Status::Applying,
+                    submitted_at: None,
                     processed_at: None,
                     change: Change {
                         title: "Title".to_owned(),

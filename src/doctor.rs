@@ -1,10 +1,12 @@
+use std::fmt::Arguments;
 use std::io::{self, Read, Write};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::diagnostics;
 use crate::install::{
     ALL_AGENTS, Agent, AgentInspection, AgentInstallStatus, HookEvent, HookSlotStatus, inspect,
     launcher,
@@ -57,9 +59,10 @@ pub fn run(project: &Project) -> Result<ExitCode> {
         .all(|item| matches!(item.status, AgentInstallStatus::NotInstalled { .. }))
     {
         problems += 1;
-        writeln!(
-            out,
-            "  problem: no agent hooks are installed in this project"
+        finding(
+            &mut out,
+            "hooks",
+            format_args!("  problem: no agent hooks are installed in this project"),
         )?;
         let claude_blocked = inspections.iter().any(|item| {
             item.agent == Agent::Claude
@@ -124,13 +127,13 @@ fn report_agent(
             blocker: Some(reason),
         } => {
             writeln!(out, "  {name} ({config}): not installed")?;
-            writeln!(out, "    note: {reason}")?;
+            finding(out, name, format_args!("    note: {reason}"))?;
             report_uninstalled_cli(out, name, version)?;
         }
         AgentInstallStatus::InvalidConfig(message) => {
             *problems += 1;
             writeln!(out, "  {name} ({config}): problem")?;
-            writeln!(out, "    problem: {message}")?;
+            finding(out, name, format_args!("    problem: {message}"))?;
             writeln!(out, "    fix: fix {config} and run `{init_cmd}`")?;
             report_installed_cli(out, inspection.agent, version, problems, warnings)?;
         }
@@ -162,7 +165,7 @@ fn report_agent(
             }
 
             if let Some(reason) = disabled_reason {
-                writeln!(out, "    problem: {reason}")?;
+                finding(out, name, format_args!("    problem: {reason}"))?;
             }
 
             let turn_start_missing = events
@@ -195,26 +198,36 @@ fn report_agent(
                             writeln!(out, "      {}: ok", event.event)?;
                         }
                         HookSlotStatus::LauncherMismatch { registered } => {
-                            writeln!(
+                            finding(
                                 out,
-                                "      {}: launcher mismatch (registered: {registered})",
-                                event.event
+                                name,
+                                format_args!(
+                                    "      {}: launcher mismatch (registered: {registered})",
+                                    event.event
+                                ),
                             )?;
                         }
                         HookSlotStatus::Missing
                             if legacy_stop_only && event.role == HookEvent::TurnStart =>
                         {
-                            writeln!(
+                            finding(
                                 out,
-                                "      {}: missing (0.1.x Stop-only installation)",
-                                event.event
+                                name,
+                                format_args!(
+                                    "      {}: missing (0.1.x Stop-only installation)",
+                                    event.event
+                                ),
                             )?;
                         }
                         HookSlotStatus::Missing => {
-                            writeln!(out, "      {}: missing", event.event)?;
+                            finding(out, name, format_args!("      {}: missing", event.event))?;
                         }
                         HookSlotStatus::Invalid(reason) => {
-                            writeln!(out, "      {}: invalid ({reason})", event.event)?;
+                            finding(
+                                out,
+                                name,
+                                format_args!("      {}: invalid ({reason})", event.event),
+                            )?;
                         }
                     }
                 }
@@ -314,7 +327,11 @@ fn report_installed_cli(
         CliVersion::Detected(text) => {
             if let Some(requirement) = claude_version_problem(agent, version) {
                 *problems += 1;
-                writeln!(out, "    cli: {text} (problem: {requirement})")?;
+                finding(
+                    out,
+                    name,
+                    format_args!("    cli: {text} (problem: {requirement})"),
+                )?;
                 writeln!(
                     out,
                     "    fix: update Claude Code to {}.{}.{} or later",
@@ -326,18 +343,25 @@ fn report_installed_cli(
         }
         CliVersion::NotFound => {
             *warnings += 1;
-            writeln!(out, "    cli: warning: `{name}` was not found in PATH")?;
+            finding(
+                out,
+                name,
+                format_args!("    cli: warning: `{name}` was not found in PATH"),
+            )?;
         }
         CliVersion::Failed(reason) => {
             *warnings += 1;
-            writeln!(out, "    cli: warning: {reason}")?;
+            finding(out, name, format_args!("    cli: warning: {reason}"))?;
         }
         CliVersion::TimedOut(timeout) => {
             *warnings += 1;
-            writeln!(
+            finding(
                 out,
-                "    cli: warning: `{name} --version` timed out after {}s",
-                timeout.as_secs()
+                name,
+                format_args!(
+                    "    cli: warning: `{name} --version` timed out after {}s",
+                    timeout.as_secs()
+                ),
             )?;
         }
     }
@@ -370,7 +394,7 @@ fn report_state(
         Ok(state) => state,
         Err(error) => {
             *problems += 1;
-            writeln!(out, "  problem: {error:#}")?;
+            finding(out, "state", format_args!("  problem: {error:#}"))?;
             writeln!(out, "  fix: inspect and repair {STATE_DIRECTORY}/")?;
             return Ok(());
         }
@@ -404,7 +428,7 @@ fn report_state(
         ConfigStatus::Corrupted(reason) => {
             *problems += 1;
             writeln!(out, "  config: problem")?;
-            writeln!(out, "    problem: {reason}")?;
+            finding(out, "state", format_args!("    problem: {reason}"))?;
             writeln!(
                 out,
                 "    fix: fix {STATE_DIRECTORY}/config.json or run `{preferred_init} --min-minutes {DEFAULT_MIN_MINUTES}`"
@@ -418,7 +442,7 @@ fn report_state(
         Err(error) => {
             *problems += 1;
             writeln!(out, "  turns: problem")?;
-            writeln!(out, "    problem: {error:#}")?;
+            finding(out, "state", format_args!("    problem: {error:#}"))?;
             writeln!(out, "    fix: inspect and repair {STATE_DIRECTORY}/turns/")?;
         }
     }
@@ -445,15 +469,18 @@ fn report_state(
                     summary.applying.len()
                 )?;
                 for item in &summary.applying {
-                    writeln!(
+                    finding(
                         out,
-                        "    applying: {} ({}) - {}",
-                        item.id,
-                        item.path.display(),
-                        item.title
+                        "state",
+                        format_args!(
+                            "    applying: {} ({}) - {}",
+                            item.id,
+                            item.path.display(),
+                            item.title
+                        ),
                     )?;
                     if let Some(recovery) = &item.recovery_conflict {
-                        writeln!(out, "      recovery: {recovery}")?;
+                        finding(out, "state", format_args!("      recovery: {recovery}"))?;
                         writeln!(
                             out,
                             "      fix: compare {} with the recovery file, move the recovery file aside, then run `ark merge {}` or `ark reject {}`",
@@ -470,7 +497,7 @@ fn report_state(
                     }
                 }
                 for error in &summary.errors {
-                    writeln!(out, "    problem: {error}")?;
+                    finding(out, "state", format_args!("    problem: {error}"))?;
                     writeln!(
                         out,
                         "    fix: inspect or remove the corrupted proposal under {STATE_DIRECTORY}/proposals/"
@@ -481,7 +508,7 @@ fn report_state(
         Err(error) => {
             *problems += 1;
             writeln!(out, "  proposals: problem")?;
-            writeln!(out, "    problem: {error:#}")?;
+            finding(out, "state", format_args!("    problem: {error:#}"))?;
             writeln!(
                 out,
                 "    fix: inspect and repair {STATE_DIRECTORY}/proposals/"
@@ -490,6 +517,12 @@ fn report_state(
     }
 
     Ok(())
+}
+
+fn finding(out: &mut impl Write, scope: &str, message: Arguments<'_>) -> io::Result<()> {
+    let message = message.to_string();
+    diagnostics::error(format_args!("doctor ({scope}): {}", message.trim_start()));
+    writeln!(out, "{message}")
 }
 
 fn report_summary(out: &mut impl Write, problems: usize, warnings: usize) -> Result<()> {
@@ -546,15 +579,21 @@ fn probe_cli_version(program: &str, timeout: Duration) -> CliVersion {
         }
     };
 
-    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
-    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_pipe_reader(program.to_owned(), pipe));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_pipe_reader(program.to_owned(), pipe));
     let deadline = Instant::now() + timeout;
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = recv_pipe(stdout_rx);
-                let stderr = recv_pipe(stderr_rx);
+                let stdout = recv_pipe(stdout_rx, program, "stdout");
+                let stderr = recv_pipe(stderr_rx, program, "stderr");
                 if status.success() {
                     let text = first_line(&stdout)
                         .or_else(|| first_line(&stderr))
@@ -574,15 +613,13 @@ fn probe_cli_version(program: &str, timeout: Duration) -> CliVersion {
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_probe(&mut child, program);
                     return CliVersion::TimedOut(timeout);
                 }
                 std::thread::sleep(CLI_POLL_INTERVAL.min(deadline - now));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_probe(&mut child, program);
                 return CliVersion::Failed(format!(
                     "failed waiting for `{program} --version`: {error}"
                 ));
@@ -591,19 +628,41 @@ fn probe_cli_version(program: &str, timeout: Duration) -> CliVersion {
     }
 }
 
-fn spawn_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+fn stop_probe(child: &mut Child, program: &str) {
+    if let Err(error) = child.kill() {
+        diagnostics::warning(format_args!("stop `{program} --version`: {error}"));
+    }
+    if let Err(error) = child.wait() {
+        diagnostics::warning(format_args!("reap `{program} --version`: {error}"));
+    }
+}
+
+fn spawn_pipe_reader(
+    program: String,
+    mut pipe: impl Read + Send + 'static,
+) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _ = (&mut pipe).take(CLI_OUTPUT_LIMIT).read_to_end(&mut buffer);
+        if let Err(error) = (&mut pipe).take(CLI_OUTPUT_LIMIT).read_to_end(&mut buffer) {
+            diagnostics::warning(format_args!("read `{program} --version` output: {error}"));
+        }
         let _ = tx.send(String::from_utf8_lossy(&buffer).into_owned());
     });
     rx
 }
 
-fn recv_pipe(rx: Option<mpsc::Receiver<String>>) -> String {
-    rx.and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok())
-        .unwrap_or_default()
+fn recv_pipe(rx: Option<mpsc::Receiver<String>>, program: &str, stream: &str) -> String {
+    rx.and_then(|rx| {
+        rx.recv_timeout(Duration::from_millis(200))
+            .inspect_err(|error| {
+                diagnostics::warning(format_args!(
+                    "collect `{program} --version` {stream}: {error}"
+                ));
+            })
+            .ok()
+    })
+    .unwrap_or_default()
 }
 
 fn first_line(text: &str) -> Option<&str> {

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::diagnostics;
 use crate::files::Directory;
 use crate::install::Agent;
 use crate::project::Project;
@@ -56,9 +57,26 @@ pub fn prepare_min_minutes(project: &Project, minutes: Option<u64>) -> Result<Mi
     let existing = state.read(CONFIG)?;
     let mut config: Map<String, Value> = existing
         .as_ref()
-        .and_then(|snapshot| serde_json::from_slice(&snapshot.contents).ok())
+        .and_then(
+            |snapshot| match serde_json::from_slice(&snapshot.contents) {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    diagnostics::warning(format_args!(
+                        "replace invalid {} with a new configuration: {error}",
+                        state.path().join(CONFIG).display()
+                    ));
+                    None
+                }
+            },
+        )
         .unwrap_or_default();
     let saved = config.get(MIN_MINUTES).and_then(Value::as_u64);
+    if saved.is_none() && config.contains_key(MIN_MINUTES) {
+        diagnostics::warning(format_args!(
+            "replace invalid {MIN_MINUTES} in {} (expected a non-negative integer)",
+            state.path().join(CONFIG).display()
+        ));
+    }
     let minutes = minutes.or(saved).unwrap_or(DEFAULT_MIN_MINUTES);
     let contents = if saved == Some(minutes) {
         None
@@ -146,6 +164,12 @@ fn saved_min_minutes(state: &Directory) -> Option<u64> {
             minutes,
             explicit: true,
         } => Some(minutes),
+        ConfigStatus::Corrupted(error) => {
+            diagnostics::warning(format_args!(
+                "use the default turn threshold ({DEFAULT_MIN_MINUTES} minutes): {error}"
+            ));
+            None
+        }
         _ => None,
     }
 }
@@ -171,10 +195,27 @@ fn existing_turns(project: &Project) -> Result<Option<Directory>> {
     state.child(TURN_DIRECTORY, false)
 }
 
-fn read_turn(turns: &Directory, name: &str) -> Option<(Vec<u8>, Turn)> {
-    let snapshot = turns.read(name).ok()??;
-    let turn = serde_json::from_slice(&snapshot.contents).ok()?;
-    Some((snapshot.contents, turn))
+fn parse_turn(turns: &Directory, name: &str, contents: &[u8]) -> Result<Turn> {
+    serde_json::from_slice(contents)
+        .with_context(|| format!("parse turn record {}", turns.path().join(name).display()))
+}
+
+fn read_turn(turns: &Directory, name: &str, operation: &str) -> Option<(Vec<u8>, Turn)> {
+    let result = turns.read(name).and_then(|snapshot| {
+        snapshot
+            .map(|file| {
+                let turn = parse_turn(turns, name, &file.contents)?;
+                Ok((file.contents, turn))
+            })
+            .transpose()
+    });
+    match result {
+        Ok(turn) => turn,
+        Err(error) => {
+            diagnostics::warning(format_args!("{operation}: {error:#}"));
+            None
+        }
+    }
 }
 
 /// Records that a turn started now. With `after_end`, an existing record is kept
@@ -188,11 +229,12 @@ pub fn start(project: &Project, agent: Agent, session: &str, after_end: bool) ->
     let name = record_name(agent, session);
     let existing = turns.read(&name)?;
     let original = existing.as_ref().map(|file| file.contents.as_slice());
-    if after_end
-        && let Some(contents) = original
-        && serde_json::from_slice::<Turn>(contents).is_ok_and(|turn| !turn.ended)
-    {
-        return Ok(());
+    if let Some(contents) = original {
+        match parse_turn(&turns, &name, contents) {
+            Ok(turn) if after_end && !turn.ended => return Ok(()),
+            Ok(_) => {}
+            Err(error) => diagnostics::warning(format_args!("replace turn record: {error:#}")),
+        }
     }
     let turn = Turn {
         agent: agent.name().to_owned(),
@@ -210,7 +252,7 @@ pub fn end(project: &Project, agent: Agent, session: &str) -> Result<()> {
     };
     let _lock = turns.lock()?;
     let name = record_name(agent, session);
-    let Some((original, mut turn)) = read_turn(&turns, &name) else {
+    let Some((original, mut turn)) = read_turn(&turns, &name, "mark turn as ended") else {
         return Ok(());
     };
     if turn.ended {
@@ -234,12 +276,16 @@ pub fn long_enough(project: &Project, agent: Agent, session: &str) -> Result<boo
     let Some(turns) = existing_turns(project)? else {
         return Ok(true);
     };
-    let Some((_, turn)) = read_turn(&turns, &record_name(agent, session)) else {
+    let name = record_name(agent, session);
+    let Some((_, turn)) = read_turn(&turns, &name, "check turn duration") else {
         return Ok(true);
     };
     let now = now()?;
     if turn.started_at > now {
-        // A start in the future is as unreliable as a missing record.
+        diagnostics::warning(format_args!(
+            "check turn duration: {} has a start time in the future",
+            turns.path().join(name).display()
+        ));
         return Ok(true);
     }
     Ok(now - turn.started_at >= minutes.saturating_mul(60))

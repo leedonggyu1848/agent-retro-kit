@@ -5,6 +5,7 @@ use tiny_http::Request;
 use uuid::Uuid;
 
 use super::{Reply, header, json_error, json_reply};
+use crate::diagnostics;
 use crate::files::FileChanged;
 use crate::project::Project;
 use crate::proposals::{ProposalError, StaleProposal, Store};
@@ -49,12 +50,12 @@ pub(super) fn process(project: &Project, request: &mut Request, action: Action) 
 
     const MAX_BODY_BYTES: usize = 1024;
     let mut body = Vec::new();
-    if request
+    if let Err(error) = request
         .as_reader()
         .take(MAX_BODY_BYTES as u64 + 1)
         .read_to_end(&mut body)
-        .is_err()
     {
+        diagnostics::warning(format_args!("read UI proposal request: {error}"));
         return json_error(400, "Could not read request body");
     }
     if body.len() > MAX_BODY_BYTES {
@@ -85,13 +86,16 @@ pub(super) fn process(project: &Project, request: &mut Request, action: Action) 
         };
         match result {
             Ok(message) => json_reply(200, json!({ "message": message })),
-            Err(error) if error.is::<StaleProposal>() => json_reply(
-                409,
-                json!({
-                    "error": format!("{error:#}"),
-                    "hint": format!("Run `ark rebase {id}` to update it, then merge it again.")
-                }),
-            ),
+            Err(error) if error.is::<StaleProposal>() => {
+                diagnostics::error(format_args!("merge proposal in UI: {error:#}"));
+                json_reply(
+                    409,
+                    json!({
+                        "error": format!("{error:#}"),
+                        "hint": format!("Run `ark rebase {id}` to update it, then merge it again.")
+                    }),
+                )
+            }
             Err(error) => proposal_error(&error),
         }
     })
@@ -116,5 +120,6 @@ fn proposal_error(error: &anyhow::Error) -> Reply {
         None if error.is::<FileChanged>() => 409,
         None => 500,
     };
+    diagnostics::error(format_args!("proposal request in UI: {error:#}"));
     json_error(status, format!("{error:#}"))
 }

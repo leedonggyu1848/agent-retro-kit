@@ -391,6 +391,9 @@ fn doctor_detects_corrupted_json_in_settings_and_ark_config() {
 
         assert!(!output.status.success(), "{bad_config}:\n{stdout}");
         assert!(stdout.contains("config: problem"), "{stdout}");
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(log.contains("ark: doctor (state): problem:"), "{log}");
+        assert!(log.contains(".ark/config.json"), "{log}");
         assert!(
             stdout.contains("ark init --agent codex --min-minutes 5"),
             "{stdout}"
@@ -462,6 +465,35 @@ fn doctor_detects_applying_proposals_with_and_without_recovery_file() {
 }
 
 #[test]
+fn doctor_reports_uninstalled_cli_failures_only_on_stdout() {
+    let bin = make_healthy_bin_dir();
+    write_stub_cli(bin.path(), "claude", "echo 'boom' >&2; exit 2");
+    write_stub_cli(bin.path(), "agy", "PATH=/bin:/usr/bin exec sleep 30");
+
+    let project = tempdir().unwrap();
+    let root = project.path();
+    let launcher = root.join("bin/ark");
+    init_agent(root, "codex", &launcher, bin.path());
+
+    let before = snapshot_tree(root);
+    let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("cli: unavailable (`claude --version` exited with"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("cli: unavailable (`agy --version` timed out"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("No problems found."), "{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(snapshot_tree(root), before);
+}
+
+#[test]
 fn doctor_handles_cli_warnings_timeouts_and_claude_min_version() {
     // Missing CLI is only a warning and exits 0.
     {
@@ -501,6 +533,7 @@ fn doctor_handles_cli_warnings_timeouts_and_claude_min_version() {
         let output = run_ark(root, &["doctor"], &launcher, bin.path(), "");
         let elapsed = started.elapsed();
         let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
 
         assert!(output.status.success(), "{stdout}");
         assert!(elapsed < Duration::from_secs(6), "doctor took {elapsed:?}");
@@ -511,6 +544,14 @@ fn doctor_handles_cli_warnings_timeouts_and_claude_min_version() {
         assert!(
             stdout.contains("cli: warning: `codex --version` timed out"),
             "{stdout}"
+        );
+        assert!(
+            stderr.contains("cli: warning: `claude --version` exited with"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("cli: warning: `codex --version` timed out"),
+            "{stderr}"
         );
         assert!(
             stdout.contains("No problems found (2 warnings)."),

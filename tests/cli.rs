@@ -898,34 +898,48 @@ fn hooks_recover_from_corrupt_turn_state_for_each_agent() {
                 "codex" => json!({"cwd": root, "session_id": "session-1",
                     "turn_id": turn, "stop_hook_active": false}),
                 _ => {
-                    return stdout(
-                        project.run(&["hook", "--agent", agent], &stop_input(root, turn, false)),
-                    );
+                    return project
+                        .run(&["hook", "--agent", agent], &stop_input(root, turn, false));
                 }
             };
-            stdout(project.run(&["hook", "--agent", agent], &input.to_string()))
+            project.run(&["hook", "--agent", agent], &input.to_string())
         };
 
         init("5");
         start();
         let [record] = turn_records(&project).try_into().unwrap();
         fs::write(&record, "{").unwrap();
-        assert_ne!(stop("corrupt-record"), skip_output, "{agent}");
+        let output = stop("corrupt-record");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(log.contains("ark: warning:"), "{agent}: {log}");
+        assert!(log.contains("parse turn record"), "{agent}: {log}");
+        assert!(
+            log.contains(record.file_name().unwrap().to_str().unwrap()),
+            "{agent}: {log}"
+        );
+        assert_ne!(stdout(output), skip_output, "{agent}");
         assert_eq!(task_count(&project), 1, "{agent}");
 
         init("0");
         fs::write(&record, "{").unwrap();
-        assert_ne!(stop("zero-threshold"), skip_output, "{agent}");
+        assert_ne!(stdout(stop("zero-threshold")), skip_output, "{agent}");
         assert_eq!(task_count(&project), 2, "{agent}");
 
         start();
         assert_eq!(read_record(&record)["session"], "session-1");
         project.write(".ark/config.json", "{");
-        assert_eq!(stop("corrupt-config-short"), skip_output, "{agent}");
+        let output = stop("corrupt-config-short");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.contains("use the default turn threshold"),
+            "{agent}: {log}"
+        );
+        assert!(log.contains(".ark/config.json"), "{agent}: {log}");
+        assert_eq!(stdout(output), skip_output, "{agent}");
         assert_eq!(task_count(&project), 2, "{agent}");
         start();
         backdate(&record, 5 * 60);
-        assert_ne!(stop("corrupt-config-long"), skip_output, "{agent}");
+        assert_ne!(stdout(stop("corrupt-config-long")), skip_output, "{agent}");
         assert_eq!(task_count(&project), 3, "{agent}");
     }
 }

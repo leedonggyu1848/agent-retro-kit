@@ -1,3 +1,4 @@
+mod diagnostics;
 mod doctor;
 mod edit;
 mod files;
@@ -193,10 +194,14 @@ impl Action {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return diagnostics::usage(error),
+    };
+    match run(cli.command) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("ark: {error:#}");
+            diagnostics::error(format_args!("{error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -239,7 +244,10 @@ fn run(command: Command) -> Result<ExitCode> {
                     println!("No changes. Proposal {id} already uses the current target.");
                 }
                 RebaseOutcome::Conflict(marked) => {
-                    eprint!("ark: proposal {id} has conflicts with the current target.\n{marked}");
+                    diagnostics::error(format_args!(
+                        "proposal {id} has conflicts with the current target.\n{}",
+                        marked.strip_suffix('\n').unwrap_or(&marked)
+                    ));
                     return Ok(ExitCode::FAILURE);
                 }
             }
@@ -350,7 +358,7 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
         let id = match store.resolve(input) {
             Ok(id) => id,
             Err(error) => {
-                eprintln!("ark: {error:#}");
+                diagnostics::error(format_args!("{error:#}"));
                 failed.push(input.clone());
                 continue;
             }
@@ -361,12 +369,12 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
         }
         if let Err(error) = action.apply(&store, project, id) {
             if error.is::<StaleProposal>() {
-                eprintln!(
-                    "ark: {error:#} Run `ark rebase {id}` to update it, then {} it again.",
+                diagnostics::error(format_args!(
+                    "{error:#} Run `ark rebase {id}` to update it, then {} it again.",
                     action.verb()
-                );
+                ));
             } else {
-                eprintln!("ark: {error:#}");
+                diagnostics::error(format_args!("{error:#}"));
             }
             failed.push(id.to_string());
         }
@@ -374,14 +382,14 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
     if failed.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
-    eprintln!(
-        "ark: {} of {} {} not {}: {}",
+    diagnostics::error(format_args!(
+        "{} of {} {} not {}: {}",
         failed.len(),
         plural(total),
         if failed.len() == 1 { "was" } else { "were" },
         action.past(),
         failed.join(", ")
-    );
+    ));
     Ok(ExitCode::FAILURE)
 }
 

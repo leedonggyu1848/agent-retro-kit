@@ -10,6 +10,8 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, open, openat
 use rustix::io::Errno;
 use uuid::Uuid;
 
+use crate::diagnostics;
+
 pub struct Directory {
     fd: OwnedFd,
     path: PathBuf,
@@ -251,10 +253,10 @@ impl Directory {
         if let Err(error) = rustix::fs::unlinkat(&self.fd, backup, AtFlags::empty())
             .and_then(|()| rustix::fs::fsync(&self.fd))
         {
-            eprintln!(
-                "ark: clean up {}: {error}",
+            diagnostics::warning(format_args!(
+                "clean up {}: {error}",
                 self.path.join(backup).display()
-            );
+            ));
         }
     }
 
@@ -427,10 +429,15 @@ impl Directory {
                     }
                     Err(error) => error,
                 }
-            } else if displaced.is_ok() {
-                FileChanged("the file changed while the update was in progress").into()
             } else {
-                anyhow!("the file changed while the update was in progress")
+                match displaced {
+                    Ok(_) => {
+                        FileChanged("the file changed while the update was in progress").into()
+                    }
+                    Err(error) => {
+                        error.context("the file changed while the update was in progress")
+                    }
+                }
             };
             (|| {
                 self.verify_staged_file(name, &staged, contents)?;

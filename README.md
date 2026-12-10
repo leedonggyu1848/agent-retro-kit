@@ -60,6 +60,16 @@ ark doctor
 - 확인 가능한 경우 각 에이전트 CLI 버전(`claude --version`, `codex --version`, `agy --version`)을 2초 시간 제한 안에 조회합니다. 설치된 에이전트의 CLI가 없거나 실행이 실패·시간 초과하면 경고로만 표시하고 점검을 계속합니다. 설치하지 않은 에이전트의 CLI 누락·실패는 `cli: not found` 또는 `cli: unavailable (...)`로 표시되며 경고 합계에는 들지 않습니다. Claude Code hook이 설치된 프로젝트에서 버전이 2.1.196 미만이면 문제로 표시합니다.
 - `.ark/config.json`의 기준 시간과 손상 여부, `.ark/proposals/`에 `applying` 상태로 남은 제안과 복구 파일 존재 여부를 확인합니다.
 
+### 진단 로그 저장하기
+
+`ark`는 명령과 hook 실행 오류, 손상된 상태에서 복구하며 계속할 때의 경고, `doctor`가 찾은 문제를 표준 오류(stderr)에 기록합니다. 파일에 모으려면 셸에서 표준 오류를 리디렉션합니다.
+
+```sh
+ark doctor 2>> ark-diagnostics.log
+```
+
+`doctor`의 점검 보고서는 터미널에서 확인하고, 같은 실행의 진단은 `ark-diagnostics.log`에서 확인합니다. `ark ui`의 진단을 저장하려면 실행할 때 같은 방식으로 리디렉션합니다.
+
 ### 자동 회고 끄기
 
 `ark init`을 실행한 프로젝트 디렉터리에서 설치에 사용한 에이전트로 제거 명령을 실행합니다.

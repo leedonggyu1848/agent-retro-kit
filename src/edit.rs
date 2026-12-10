@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 /// Text a person saved in the editor, still in its temporary file.
+use crate::diagnostics;
+
 pub struct Edited {
     pub contents: String,
     pub file: PathBuf,
@@ -16,7 +18,14 @@ pub struct Edited {
 
 impl Edited {
     pub fn remove(self) {
-        let _ = fs::remove_dir_all(self.directory);
+        if let Err(error) = fs::remove_dir_all(&self.directory)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            diagnostics::warning(format_args!(
+                "clean up {}: {error}",
+                self.directory.display()
+            ));
+        }
     }
 }
 

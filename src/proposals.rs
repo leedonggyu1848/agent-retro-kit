@@ -389,51 +389,27 @@ impl Store {
     /// Returns submitted proposals that still wait for review, optionally only those for
     /// `target`, ordered by ID.
     pub fn list(project: &Project, target: Option<&Path>) -> Result<Vec<PendingProposal>> {
-        target.map(check_target_filter).transpose()?;
-        let store = Self::existing(project)?;
-        let proposals = store
-            .as_ref()
-            .map(|store| store.directory.child(PROPOSAL_DIRECTORY, false))
-            .transpose()?
-            .flatten();
-        let Some(proposals) = proposals else {
-            return Ok(Vec::new());
-        };
-        let mut pending = Vec::new();
-        for id in proposal_ids(&proposals)? {
-            let Some(directory) = proposals.child(id.to_string(), false)? else {
-                continue;
-            };
-            let Some(record) = Record::read(&directory)? else {
-                continue;
-            };
-            if target.is_some_and(|target| !target_matches(target, &record.proposal.path)) {
-                continue;
-            }
-            if let State::Submitted {
+        Self::submitted(project, target, |id, proposal| match proposal.state {
+            State::Submitted {
                 status: Status::Pending | Status::Applying,
                 submitted_at,
                 change,
                 ..
-            } = record.proposal.state
-            {
-                pending.push(PendingProposal {
-                    id,
-                    title: change.title,
-                    path: record.proposal.path,
-                    submitted_at,
-                    new_file: record.proposal.new_file,
-                });
-            }
-        }
-        Ok(pending)
+            } => Some(PendingProposal {
+                id,
+                title: change.title,
+                path: proposal.path,
+                submitted_at,
+                new_file: proposal.new_file,
+            }),
+            _ => None,
+        })
     }
 
     /// Returns merged and rejected proposals in the order they were processed. Proposals
     /// without a recorded time come first, because they predate the field. Ties keep ID order.
     pub fn history(project: &Project, target: Option<&Path>) -> Result<Vec<ProcessedProposal>> {
-        let mut processed = Vec::new();
-        for (id, proposal) in Self::submitted(project, target)? {
+        let mut processed = Self::submitted(project, target, |id, proposal| {
             let State::Submitted {
                 status,
                 processed_at,
@@ -441,21 +417,21 @@ impl Store {
                 ..
             } = proposal.state
             else {
-                continue;
+                return None;
             };
             let merged = match status {
                 Status::Merged => true,
                 Status::Rejected => false,
-                Status::Pending | Status::Applying => continue,
+                Status::Pending | Status::Applying => return None,
             };
-            processed.push(ProcessedProposal {
+            Some(ProcessedProposal {
                 id,
                 title: change.title,
                 path: proposal.path,
                 merged,
                 processed_at,
-            });
-        }
+            })
+        })?;
         processed.sort_by_key(|proposal| proposal.processed_at);
         Ok(processed)
     }
@@ -466,11 +442,12 @@ impl Store {
         target: Option<&Path>,
     ) -> Result<BTreeMap<PathBuf, TargetStats>> {
         let mut stats = BTreeMap::<PathBuf, TargetStats>::new();
-        for (_, proposal) in Self::submitted(project, target)? {
-            let State::Submitted { status, .. } = proposal.state else {
-                continue;
-            };
-            let counts = stats.entry(proposal.path).or_default();
+        let statuses = Self::submitted(project, target, |_, proposal| match proposal.state {
+            State::Submitted { status, .. } => Some((proposal.path, status)),
+            State::Draft => None,
+        })?;
+        for (path, status) in statuses {
+            let counts = stats.entry(path).or_default();
             match status {
                 Status::Pending | Status::Applying => counts.pending += 1,
                 Status::Merged => counts.merged += 1,
@@ -480,9 +457,15 @@ impl Store {
         Ok(stats)
     }
 
-    /// Reads every submitted proposal, optionally only those for `target`, ordered by ID.
+    /// Reads every submitted proposal, optionally only those for `target`, in ID order and
+    /// keeps what `select` returns for each. `select` runs as each record is read, so the
+    /// proposal contents it does not keep are not held until the traversal ends.
     /// The lock is released before returning, and no record is rewritten.
-    fn submitted(project: &Project, target: Option<&Path>) -> Result<Vec<(Uuid, Proposal)>> {
+    fn submitted<T>(
+        project: &Project,
+        target: Option<&Path>,
+        mut select: impl FnMut(Uuid, Proposal) -> Option<T>,
+    ) -> Result<Vec<T>> {
         target.map(check_target_filter).transpose()?;
         let Some(store) = Self::existing(project)? else {
             return Ok(Vec::new());
@@ -490,7 +473,7 @@ impl Store {
         let Some(proposals) = store.directory.child(PROPOSAL_DIRECTORY, false)? else {
             return Ok(Vec::new());
         };
-        let mut submitted = Vec::new();
+        let mut selected = Vec::new();
         for id in proposal_ids(&proposals)? {
             let Some(directory) = proposals.child(id.to_string(), false)? else {
                 continue;
@@ -504,9 +487,9 @@ impl Store {
             {
                 continue;
             }
-            submitted.push((id, proposal));
+            selected.extend(select(id, proposal));
         }
-        Ok(submitted)
+        Ok(selected)
     }
 
     pub fn show(&self, id: Uuid) -> Result<ProposalDetail> {
@@ -1070,6 +1053,117 @@ mod tests {
         assert_eq!(format_utc(1_796_871_845), "2026-12-10T03:04:05Z");
     }
 
+    fn submitted_proposal(task: Task, path: &str, status: Status) -> Proposal {
+        Proposal {
+            task,
+            path: PathBuf::from(path),
+            base: "basis".to_owned(),
+            new_file: false,
+            state: State::Submitted {
+                status,
+                submitted_at: None,
+                processed_at: None,
+                change: Change {
+                    title: "Title".to_owned(),
+                    reason: "Reason".to_owned(),
+                    contents: "proposal".to_owned(),
+                    edited_at: None,
+                    submitted_contents: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn list_selects_waiting_proposals_in_id_order_and_releases_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project {
+            root: Directory::open(root.path()).unwrap(),
+        };
+        assert!(Store::list(&project, None).unwrap().is_empty());
+        assert!(!root.path().join(STATE_DIRECTORY).exists());
+
+        let store = Store::open(&project).unwrap();
+        let proposals = store.directory.create_child(PROPOSAL_DIRECTORY).unwrap();
+        let mut expected = Vec::new();
+        for (prompt, path, status) in [
+            ("pending", "AGENTS.md", Some(Status::Pending)),
+            (
+                "applying",
+                ".agents/skills/review/SKILL.md",
+                Some(Status::Applying),
+            ),
+            ("merged", "AGENTS.md", Some(Status::Merged)),
+            ("rejected", "AGENTS.md", Some(Status::Rejected)),
+            ("draft", "AGENTS.md", None),
+        ] {
+            let task = Task {
+                source: None,
+                session_id: "session".to_owned(),
+                prompt_id: prompt.to_owned(),
+            };
+            let id = task.id();
+            let mut proposal = submitted_proposal(task, path, status.unwrap_or(Status::Pending));
+            match status {
+                Some(Status::Pending | Status::Applying) => expected.push((id, path)),
+                Some(Status::Merged | Status::Rejected) => {}
+                None => proposal.state = State::Draft,
+            }
+            Record::create(proposals.create_child(id.to_string()).unwrap(), proposal).unwrap();
+        }
+        // A proposal directory without a record yet is skipped.
+        proposals.create_child(Uuid::nil().to_string()).unwrap();
+        drop(store);
+        expected.sort();
+
+        let listed = |target: Option<&str>| {
+            Store::list(&project, target.map(Path::new))
+                .unwrap()
+                .into_iter()
+                .map(|proposal| (proposal.id, proposal.path))
+                .collect::<Vec<_>>()
+        };
+        let all = expected
+            .iter()
+            .map(|(id, path)| (*id, PathBuf::from(path)))
+            .collect::<Vec<_>>();
+        assert_eq!(listed(None), all);
+        assert_eq!(
+            listed(Some("review")),
+            all.iter()
+                .filter(|(_, path)| path != Path::new("AGENTS.md"))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            listed(Some("./AGENTS.md")),
+            all.iter()
+                .filter(|(_, path)| path == Path::new("AGENTS.md"))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(Store::list(&project, Some(Path::new("../AGENTS.md"))).is_err());
+
+        let lock = fs::File::open(root.path().join(STATE_DIRECTORY).join("lock")).unwrap();
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+
+        // A damaged record stops the list instead of being skipped, as before.
+        let damaged = root
+            .path()
+            .join(STATE_DIRECTORY)
+            .join(PROPOSAL_DIRECTORY)
+            .join(expected[0].0.to_string())
+            .join(RECORD);
+        fs::write(&damaged, "{").unwrap();
+        let Err(error) = Store::list(&project, None) else {
+            panic!("a damaged record was skipped");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains(&damaged.display().to_string()), "{error}");
+        lock.try_lock().unwrap();
+    }
+
     #[test]
     fn interrupted_exchange_keeps_the_proposal_pending_until_recovery() {
         let root = tempfile::tempdir().unwrap();
@@ -1095,24 +1189,7 @@ mod tests {
             .unwrap();
         Record::create(
             directory,
-            Proposal {
-                task,
-                path: PathBuf::from("AGENTS.md"),
-                base: "basis".to_owned(),
-                new_file: false,
-                state: State::Submitted {
-                    status: Status::Applying,
-                    submitted_at: None,
-                    processed_at: None,
-                    change: Change {
-                        title: "Title".to_owned(),
-                        reason: "Reason".to_owned(),
-                        contents: "proposal".to_owned(),
-                        edited_at: None,
-                        submitted_contents: None,
-                    },
-                },
-            },
+            submitted_proposal(task, "AGENTS.md", Status::Applying),
         )
         .unwrap();
 

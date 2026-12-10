@@ -8,6 +8,7 @@ mod retro;
 mod turn;
 mod ui;
 
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -54,11 +55,20 @@ enum Command {
     #[command(about = "List pending proposals")]
     List,
     #[command(about = "Show a proposal and its diff")]
-    Show { id: Uuid },
+    Show {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
     #[command(about = "Apply one pending proposal")]
-    Merge { id: Uuid },
+    Merge {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
     #[command(about = "Reject one pending proposal")]
-    Reject { id: Uuid },
+    Reject {
+        /// A proposal ID or a unique prefix of at least 4 characters
+        id: String,
+    },
     #[command(about = "Serve a local page that lists pending proposals")]
     Ui {
         /// Listen on this port of 127.0.0.1. Defaults to a free port chosen by the OS.
@@ -104,7 +114,7 @@ fn run(command: Command) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let project = Project::current()?;
-    let proposal_store = |id| {
+    let proposal_store = |id: &dyn Display| {
         Store::existing(&project)?
             .with_context(|| format!("no retrospective state for {id} in this project"))
     };
@@ -114,18 +124,25 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Doctor => return doctor::run(&project),
         Command::Retro { task_key } => retro::print(&project, task_key)?,
         Command::List => print_list(&Store::list(&project)?),
-        Command::Show { id } => print_detail(&proposal_store(id)?.show(id)?),
+        Command::Show { id } => {
+            let store = proposal_store(&id)?;
+            print_detail(&store.show(store.resolve(&id)?)?);
+        }
         Command::Merge { id } => {
-            let path = proposal_store(id)?.merge(&project, id)?;
+            let store = proposal_store(&id)?;
+            let id = store.resolve(&id)?;
+            let path = store.merge(&project, id)?;
             println!("Merged {id} into {}.", path.display());
         }
         Command::Reject { id } => {
-            proposal_store(id)?.reject(&project, id)?;
+            let store = proposal_store(&id)?;
+            let id = store.resolve(&id)?;
+            store.reject(&project, id)?;
             println!("Rejected {id}.");
         }
         Command::Ui { port } => ui::serve(project, port)?,
-        Command::Draft { task, path } => proposal_store(task)?.draft(&project, task, &path)?,
-        Command::Submit { id, title, reason } => proposal_store(id)?.submit(id, title, reason)?,
+        Command::Draft { task, path } => proposal_store(&task)?.draft(&project, task, &path)?,
+        Command::Submit { id, title, reason } => proposal_store(&id)?.submit(id, title, reason)?,
         Command::Hook { .. } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)

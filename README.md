@@ -97,6 +97,8 @@ ark show "$PROPOSAL_ID"
 
 `ark show`에서 관찰한 문제, 수정 이유, 적용할 diff를 확인합니다. 적용하려면 `merge`를 실행합니다.
 
+`show`, `merge`, `reject`에는 전체 ID 대신 ID 앞부분을 4자 이상 입력해도 됩니다(예: `ark show 7f6c`). 대소문자는 구분하지 않습니다. 앞부분이 이미 처리한 제안을 포함해 여러 제안과 일치하면 후보 ID를 보여 주고 아무 제안도 바꾸지 않으므로, 더 길게 입력합니다.
+
 ```sh
 ark merge "$PROPOSAL_ID"
 ```

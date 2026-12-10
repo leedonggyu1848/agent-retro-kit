@@ -1,9 +1,10 @@
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::Result;
 use rustix::fs::FileType;
 use serde::Serialize;
 
 use crate::diagnostics;
 use crate::files::Directory;
+use crate::frontmatter;
 use crate::project::Project;
 
 const SKILL_FILE: &str = "SKILL.md";
@@ -80,13 +81,13 @@ fn scan_root(root: &Directory, config: &str, skills: &mut Vec<Skill>) -> Result<
 
 impl Skill {
     fn parse(&mut self, contents: String) {
-        match frontmatter(&contents) {
-            Ok((header, body)) => {
-                self.body = body.to_owned();
-                match metadata(header) {
-                    Ok((name, description)) => {
-                        self.name = Some(name);
-                        self.description = Some(description);
+        match frontmatter::split(&contents) {
+            Ok(parts) => {
+                self.body = parts.body.to_owned();
+                match frontmatter::parse_metadata(parts.header) {
+                    Ok(metadata) => {
+                        self.name = Some(metadata.name);
+                        self.description = Some(metadata.description);
                     }
                     Err(error) => self.error = Some(error.to_string()),
                 }
@@ -97,91 +98,4 @@ impl Skill {
             }
         }
     }
-}
-
-fn frontmatter(contents: &str) -> Result<(&str, &str)> {
-    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    let mut lines = contents.split_inclusive('\n');
-    let opening = lines
-        .next()
-        .filter(|line| line.trim_end() == "---")
-        .ok_or_else(|| anyhow!("Missing frontmatter"))?;
-    let mut offset = opening.len();
-    for line in lines {
-        if line.trim_end() == "---" {
-            return Ok((
-                &contents[opening.len()..offset],
-                &contents[offset + line.len()..],
-            ));
-        }
-        offset += line.len();
-    }
-    bail!("Frontmatter has no closing ---")
-}
-
-fn metadata(header: &str) -> Result<(String, String)> {
-    let mut name = None;
-    let mut description = None;
-    let mut ignored_indent = None;
-    for (index, line) in header.lines().enumerate() {
-        let indentation = line.len() - line.trim_start().len();
-        let line = line.trim();
-        if line.is_empty()
-            || line.starts_with('#')
-            || ignored_indent.is_some_and(|indent| indentation > indent)
-        {
-            continue;
-        }
-        let (key, value) = line
-            .split_once(':')
-            .filter(|(key, _)| !key.trim_end().is_empty())
-            .ok_or_else(|| anyhow!("Expected key: value on frontmatter line {}", index + 2))?;
-        let key = key.trim_end();
-        let field = match key {
-            "name" => &mut name,
-            "description" => &mut description,
-            _ => {
-                ignored_indent = Some(indentation);
-                continue;
-            }
-        };
-        ignored_indent = None;
-        ensure!(field.is_none(), "Duplicate frontmatter field {key}");
-        *field = Some(
-            scalar(value)
-                .ok_or_else(|| anyhow!("Expected a non-empty single-line value for {key}"))?,
-        );
-    }
-    Ok((
-        name.ok_or_else(|| anyhow!("Missing frontmatter field name"))?,
-        description.ok_or_else(|| anyhow!("Missing frontmatter field description"))?,
-    ))
-}
-
-fn scalar(value: &str) -> Option<String> {
-    let value = value.trim();
-    let text = if value.starts_with('"') {
-        serde_json::from_str::<String>(value).ok()?
-    } else if let Some(value) = value.strip_prefix('\'') {
-        let value = value.strip_suffix('\'')?;
-        let mut parts = value.split('\'');
-        let mut text = parts.next()?.to_owned();
-        while let Some(part) = parts.next() {
-            if !part.is_empty() {
-                return None;
-            }
-            text.push('\'');
-            text.push_str(parts.next()?);
-        }
-        text
-    } else {
-        let value = value
-            .split_once(" #")
-            .map_or(value, |(text, _)| text.trim_end());
-        if value.starts_with(['[', '{', '>', '|', '*', '&', '!', '#']) || value.contains(": ") {
-            return None;
-        }
-        value.to_owned()
-    };
-    (!text.trim().is_empty()).then_some(text)
 }

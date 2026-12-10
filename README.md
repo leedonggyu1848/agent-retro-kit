@@ -46,6 +46,20 @@ ark init --min-minutes 10
 
 `ark` 설치 경로가 바뀌면 해당 에이전트의 설치 명령을 다시 실행합니다. 이전 경로와 새 경로를 확인하고 갱신을 승인합니다. Codex에서는 변경된 hook도 검토합니다. Stop hook만 있는 기존 설치에서 다시 `init`하면 턴 시작 hook만 추가되고 Stop hook은 그대로 남습니다.
 
+### 설치 상태 점검하기
+
+프로젝트 루트에서 `ark doctor`를 실행하면 파일을 바꾸지 않고 현재 설치 상태를 점검합니다.
+
+```sh
+ark doctor
+```
+
+정상이라면 종료 코드 `0`과 함께 `No problems found.`가 출력됩니다. 문제가 하나라도 있으면 해결 명령을 안내하고 0이 아닌 코드로 종료합니다.
+
+- 에이전트별 설정(`.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json`)에서 턴 시작 hook(`UserPromptSubmit` / `PreInvocation`)과 Stop hook 등록 여부, Stop hook만 있는 0.1.x 형식, 등록된 `ark` 경로와 현재 실행 파일 일치 여부, `ark-retrospective` 그룹 비활성(`enabled: false`)과 `disableAllHooks: true`, JSON 손상을 확인합니다. 설치하지 않은 에이전트는 `not installed`로 표시되며, 세 에이전트가 모두 미설치일 때만 문제로 봅니다.
+- 확인 가능한 경우 각 에이전트 CLI 버전(`claude --version`, `codex --version`, `agy --version`)을 시간 제한 안에 조회합니다. CLI가 없거나 실행이 실패하면 경고로만 표시하고 점검을 계속합니다. Claude Code hook이 설치된 프로젝트에서 버전이 2.1.196 미만이면 문제로 표시합니다.
+- `.ark/config.json`의 기준 시간과 손상 여부, `.ark/proposals/`에 `applying` 상태로 남은 제안과 복구 파일 존재 여부를 확인합니다.
+
 ### 자동 회고 끄기
 
 `ark init`을 실행한 프로젝트 디렉터리에서 설치에 사용한 에이전트로 제거 명령을 실행합니다.

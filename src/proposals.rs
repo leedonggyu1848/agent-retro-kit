@@ -86,6 +86,90 @@ struct Record {
     proposal: Proposal,
 }
 
+#[derive(Debug, Clone)]
+pub struct ApplyingProposal {
+    pub id: Uuid,
+    pub path: PathBuf,
+    pub title: String,
+    pub recovery_conflict: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProposalSummary {
+    pub pending: usize,
+    pub applying: Vec<ApplyingProposal>,
+    pub errors: Vec<String>,
+}
+
+/// Inspects `.ark/proposals/` without locking or modifying any files.
+pub fn inspect_proposals(project: &Project, state: Option<&Directory>) -> Result<ProposalSummary> {
+    let Some(state) = state else {
+        return Ok(ProposalSummary::default());
+    };
+    let Some(proposals) = state.child(PROPOSAL_DIRECTORY, false)? else {
+        return Ok(ProposalSummary::default());
+    };
+    let mut summary = ProposalSummary::default();
+    for id in proposal_ids(&proposals)? {
+        let directory = match proposals.child(id.to_string(), false) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => continue,
+            Err(error) => {
+                summary.errors.push(format!("{error:#}"));
+                continue;
+            }
+        };
+        let record = match Record::read(&directory) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(error) => {
+                summary.errors.push(format!("{error:#}"));
+                continue;
+            }
+        };
+        match record.proposal.state {
+            State::Submitted {
+                status: Status::Pending,
+                ..
+            } => summary.pending += 1,
+            State::Submitted {
+                status: Status::Applying,
+                change,
+            } => {
+                let recovery_conflict = match project.recovery_target(&record.proposal.path) {
+                    Ok((target_dir, _)) => target_dir
+                        .ensure_no_recovery(id)
+                        .err()
+                        .map(|error| format!("{error:#}")),
+                    Err(_) => None,
+                };
+                summary.applying.push(ApplyingProposal {
+                    id,
+                    path: record.proposal.path,
+                    title: change.title,
+                    recovery_conflict,
+                });
+            }
+            State::Draft
+            | State::Submitted {
+                status: Status::Merged | Status::Rejected,
+                ..
+            } => {}
+        }
+    }
+    Ok(summary)
+}
+
+fn proposal_ids(proposals: &Directory) -> Result<Vec<Uuid>> {
+    let mut ids = proposals
+        .names()?
+        .into_iter()
+        .filter_map(|name| Uuid::parse_str(&name).ok())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 impl Store {
     pub fn open(project: &Project) -> Result<Self> {
         Self::lock(project.root.create_child(STATE_DIRECTORY)?)
@@ -206,14 +290,8 @@ impl Store {
             println!("No pending proposals.");
             return Ok(());
         };
-        let mut ids = proposals
-            .names()?
-            .into_iter()
-            .filter_map(|name| Uuid::parse_str(&name).ok())
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
         let mut found = false;
-        for id in ids {
+        for id in proposal_ids(&proposals)? {
             let Some(directory) = proposals.child(id.to_string(), false)? else {
                 continue;
             };

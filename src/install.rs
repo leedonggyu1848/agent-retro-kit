@@ -14,6 +14,8 @@ use crate::turn;
 const AGY_GROUP: &str = "ark-retrospective";
 const STATUS_MESSAGE: &str = "ark retrospective";
 
+pub const ALL_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Agy];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Agent {
     Claude,
@@ -53,6 +55,27 @@ impl Agent {
             Self::Claude => (".claude", "settings.json"),
             Self::Codex => (".codex", "hooks.json"),
             Self::Agy => (".agents", "hooks.json"),
+        }
+    }
+
+    pub fn config_path(self) -> PathBuf {
+        let (dir_name, filename) = self.config();
+        PathBuf::from(dir_name).join(filename)
+    }
+
+    pub fn init_command(self) -> &'static str {
+        match self {
+            Self::Claude => "ark init",
+            Self::Codex => "ark init --agent codex",
+            Self::Agy => "ark init --agent agy",
+        }
+    }
+
+    pub fn uninstall_command(self) -> &'static str {
+        match self {
+            Self::Claude => "ark uninstall",
+            Self::Codex => "ark uninstall --agent codex",
+            Self::Agy => "ark uninstall --agent agy",
         }
     }
 
@@ -163,6 +186,156 @@ fn stop_index(agent: Agent) -> usize {
         .iter()
         .position(|(_, role)| *role == HookEvent::Stop)
         .expect("every agent has a Stop hook")
+}
+
+/// Status of a single expected ark hook slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookSlotStatus {
+    Current,
+    LauncherMismatch { registered: String },
+    Missing,
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct EventHookStatus {
+    pub event: &'static str,
+    pub role: HookEvent,
+    pub status: HookSlotStatus,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentInstallStatus {
+    NotInstalled,
+    InvalidConfig(String),
+    Installed {
+        disabled_reason: Option<String>,
+        events: Vec<EventHookStatus>,
+    },
+}
+
+pub struct AgentInspection {
+    pub agent: Agent,
+    pub config_path: PathBuf,
+    pub status: AgentInstallStatus,
+}
+
+/// Inspects an agent's hook configuration without modifying any files.
+pub fn inspect(project: &Project, agent: Agent) -> Result<AgentInspection> {
+    let config_path = agent.config_path();
+    let full_path = project.root.path().join(&config_path);
+    let expected = expected_handlers(agent)?;
+    let status = inspect_status(&project.root, agent, &full_path, &expected);
+    Ok(AgentInspection {
+        agent,
+        config_path,
+        status,
+    })
+}
+
+fn inspect_status(
+    root: &Directory,
+    agent: Agent,
+    full_path: &Path,
+    expected: &[Expected],
+) -> AgentInstallStatus {
+    let snapshot = match read_config(root, agent) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return AgentInstallStatus::NotInstalled,
+        Err(error) => return AgentInstallStatus::InvalidConfig(format!("{error:#}")),
+    };
+    let object = match parse_config(&snapshot.contents, full_path) {
+        Ok(object) => object,
+        Err(error) => return AgentInstallStatus::InvalidConfig(format!("{error:#}")),
+    };
+    if agent == Agent::Agy {
+        let Some(group) = object.get(AGY_GROUP) else {
+            return AgentInstallStatus::NotInstalled;
+        };
+        if !group.is_object() {
+            return AgentInstallStatus::InvalidConfig(format!(
+                "the {AGY_GROUP} hook group must be an object"
+            ));
+        }
+        let disabled_reason = match group.get("enabled") {
+            None | Some(Value::Bool(true)) => None,
+            Some(Value::Bool(false)) => Some(format!(
+                "the {AGY_GROUP} hook group is disabled (enabled: false)"
+            )),
+            Some(_) => Some(format!(
+                "the {AGY_GROUP} hook group has an invalid enabled flag"
+            )),
+        };
+        let events = expected
+            .iter()
+            .map(|entry| {
+                let status = match agy_event_handler(group, entry) {
+                    Ok(None) => HookSlotStatus::Missing,
+                    Ok(Some(handler)) => classify_matched_handler(handler, entry, Agent::Agy),
+                    Err(error) => HookSlotStatus::Invalid(format!("{error:#}")),
+                };
+                EventHookStatus {
+                    event: entry.event,
+                    role: entry.role,
+                    status,
+                }
+            })
+            .collect();
+        return AgentInstallStatus::Installed {
+            disabled_reason,
+            events,
+        };
+    }
+
+    let Some(hooks) = object.get("hooks") else {
+        return AgentInstallStatus::NotInstalled;
+    };
+    let found = match find_installed(hooks, expected, full_path, agent) {
+        Ok(found) => found,
+        Err(error) => return AgentInstallStatus::InvalidConfig(format!("{error:#}")),
+    };
+    if found.iter().all(Option::is_none) {
+        return AgentInstallStatus::NotInstalled;
+    }
+    let disabled_reason = if agent == Agent::Claude {
+        check_claude_disable_all_hooks(&object, full_path)
+            .err()
+            .map(|error| format!("{error:#}"))
+    } else {
+        None
+    };
+    let events = expected
+        .iter()
+        .zip(found)
+        .map(|(entry, slot)| {
+            let status = match slot {
+                None => HookSlotStatus::Missing,
+                Some((group, handler)) => {
+                    let actual = &hooks[entry.event][group]["hooks"][handler];
+                    classify_matched_handler(actual, entry, agent)
+                }
+            };
+            EventHookStatus {
+                event: entry.event,
+                role: entry.role,
+                status,
+            }
+        })
+        .collect();
+    AgentInstallStatus::Installed {
+        disabled_reason,
+        events,
+    }
+}
+
+fn classify_matched_handler(actual: &Value, expected: &Expected, agent: Agent) -> HookSlotStatus {
+    if *actual == expected.handler {
+        HookSlotStatus::Current
+    } else {
+        let registered = installed_launcher(actual, expected, agent)
+            .unwrap_or_else(|| actual["command"].as_str().unwrap_or("<unknown>").to_owned());
+        HookSlotStatus::LauncherMismatch { registered }
+    }
 }
 
 /// Reports whether the project's Stop hook runs this ark executable.
@@ -490,19 +663,24 @@ fn report_installation(agent: Agent, path: &Path, minutes: u64) {
     }
 }
 
+fn check_claude_disable_all_hooks(object: &Map<String, Value>, path: &Path) -> Result<()> {
+    if let Some(disabled) = object.get("disableAllHooks") {
+        let disabled = disabled
+            .as_bool()
+            .with_context(|| format!("{}: disableAllHooks must be a boolean", path.display()))?;
+        ensure!(!disabled, "{}: disableAllHooks is true", path.display());
+    }
+    Ok(())
+}
+
 fn prepare_grouped(
     object: &mut Map<String, Value>,
     expected: &[Expected],
     path: &Path,
     agent: Agent,
 ) -> Result<Vec<Option<Value>>> {
-    if agent == Agent::Claude
-        && let Some(disabled) = object.get("disableAllHooks")
-    {
-        let disabled = disabled
-            .as_bool()
-            .with_context(|| format!("{}: disableAllHooks must be a boolean", path.display()))?;
-        ensure!(!disabled, "{}: disableAllHooks is true", path.display());
+    if agent == Agent::Claude {
+        check_claude_disable_all_hooks(object, path)?;
     }
     let hooks = object.entry("hooks").or_insert_with(|| json!({}));
     let found = find_installed(hooks, expected, path, agent)?;
@@ -572,24 +750,26 @@ fn agy_handlers<'a>(group: &'a Value, expected: &[Expected]) -> Result<Vec<Optio
     );
     expected
         .iter()
-        .map(|expected| {
-            let event = expected.event;
-            let Some(entries) = group.get(event) else {
-                return Ok(None);
-            };
-            let entries = entries
-                .as_array()
-                .with_context(|| format!("existing {AGY_GROUP} group has no {event} handlers"))?;
-            let [entry] = entries.as_slice() else {
-                bail!("expected exactly one {event} handler in the existing {AGY_GROUP} group");
-            };
-            ensure!(
-                matches_except_launcher(entry, expected, Agent::Agy),
-                "unexpected {event} handler in existing {AGY_GROUP} group"
-            );
-            Ok(Some(entry))
-        })
+        .map(|expected| agy_event_handler(group, expected))
         .collect()
+}
+
+fn agy_event_handler<'a>(group: &'a Value, expected: &Expected) -> Result<Option<&'a Value>> {
+    let event = expected.event;
+    let Some(entries) = group.get(event) else {
+        return Ok(None);
+    };
+    let entries = entries
+        .as_array()
+        .with_context(|| format!("existing {AGY_GROUP} group has no {event} handlers"))?;
+    let [entry] = entries.as_slice() else {
+        bail!("expected exactly one {event} handler in the existing {AGY_GROUP} group");
+    };
+    ensure!(
+        matches_except_launcher(entry, expected, Agent::Agy),
+        "unexpected {event} handler in existing {AGY_GROUP} group"
+    );
+    Ok(Some(entry))
 }
 
 /// Finds the ark handler for each expected event, as (group, handler) indexes.
@@ -664,26 +844,24 @@ fn find_installed(
     Ok(found)
 }
 
-fn matches_except_launcher(entry: &Value, expected: &Expected, agent: Agent) -> bool {
-    if *entry == expected.handler {
-        return true;
-    }
-    let Some(command) = entry["command"].as_str() else {
-        return false;
-    };
+fn installed_launcher(entry: &Value, expected: &Expected, agent: Agent) -> Option<String> {
+    let command = entry["command"].as_str()?;
     let path = match agent {
         Agent::Claude => command.to_owned(),
         Agent::Codex | Agent::Agy => {
-            let Some((quoted, _args)) = command.rsplit_once(" hook --agent ") else {
-                return false;
-            };
-            let Some(inner) = quoted.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) else {
-                return false;
-            };
+            let (quoted, _args) = command.rsplit_once(" hook --agent ")?;
+            let inner = quoted
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))?;
             inner.replace("'\"'\"'", "'")
         }
     };
-    Path::new(&path).is_absolute() && agent.handler(&path, expected.role) == *entry
+    (Path::new(&path).is_absolute() && agent.handler(&path, expected.role) == *entry)
+        .then_some(path)
+}
+
+fn matches_except_launcher(entry: &Value, expected: &Expected, agent: Agent) -> bool {
+    *entry == expected.handler || installed_launcher(entry, expected, agent).is_some()
 }
 
 fn validate_handler(handler: &Value) -> Result<()> {

@@ -74,10 +74,80 @@ pub fn prepare_min_minutes(project: &Project, minutes: Option<u64>) -> Result<Mi
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigStatus {
+    Default { minutes: u64 },
+    Valid { minutes: u64, explicit: bool },
+    Corrupted(String),
+}
+
+/// Inspects `.ark/config.json` without creating or modifying files.
+pub fn inspect_config(state: Option<&Directory>) -> ConfigStatus {
+    let Some(state) = state else {
+        return ConfigStatus::Default {
+            minutes: DEFAULT_MIN_MINUTES,
+        };
+    };
+    let path = state.path().join(CONFIG);
+    let snapshot = match state.read(CONFIG) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return ConfigStatus::Default {
+                minutes: DEFAULT_MIN_MINUTES,
+            };
+        }
+        Err(error) => return ConfigStatus::Corrupted(format!("{error:#}")),
+    };
+    let config: Map<String, Value> = match serde_json::from_slice(&snapshot.contents) {
+        Ok(config) => config,
+        Err(error) => {
+            return ConfigStatus::Corrupted(format!(
+                "parse {} as a JSON object: {error}",
+                path.display()
+            ));
+        }
+    };
+    match config.get(MIN_MINUTES) {
+        None => ConfigStatus::Valid {
+            minutes: DEFAULT_MIN_MINUTES,
+            explicit: false,
+        },
+        Some(value) => match value.as_u64() {
+            Some(minutes) => ConfigStatus::Valid {
+                minutes,
+                explicit: true,
+            },
+            None => ConfigStatus::Corrupted(format!(
+                "{}: {MIN_MINUTES} must be a non-negative integer",
+                path.display()
+            )),
+        },
+    }
+}
+
+/// Counts recorded turn files in `.ark/turns/` without modifying files.
+pub fn inspect_turns(state: Option<&Directory>) -> Result<usize> {
+    let Some(state) = state else {
+        return Ok(0);
+    };
+    let Some(turns) = state.child(TURN_DIRECTORY, false)? else {
+        return Ok(0);
+    };
+    Ok(turns
+        .names()?
+        .into_iter()
+        .filter(|name| name.ends_with(".json"))
+        .count())
+}
+
 fn saved_min_minutes(state: &Directory) -> Option<u64> {
-    let snapshot = state.read(CONFIG).ok()??;
-    let config: Map<String, Value> = serde_json::from_slice(&snapshot.contents).ok()?;
-    config.get(MIN_MINUTES)?.as_u64()
+    match inspect_config(Some(state)) {
+        ConfigStatus::Valid {
+            minutes,
+            explicit: true,
+        } => Some(minutes),
+        _ => None,
+    }
 }
 
 /// Returns a file name for the session that is safe for any session ID.

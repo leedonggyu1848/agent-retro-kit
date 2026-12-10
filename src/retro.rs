@@ -29,31 +29,16 @@ pub fn instructions(project: &Project, task: Task) -> Result<Option<String>> {
     let executable = executable
         .to_str()
         .context("the ark executable path is not UTF-8")?;
+    let root = shell_quote(&project.root.path().to_string_lossy());
+    let ark = shell_quote(executable);
     let context = format!(
-        "Perform a short retrospective on the task you just finished. Propose at most one change that clearly cuts tokens or time the next time similar work is done.
-
-1. Find waste. Name one part of this task that wasted effort: rereading the same files, rerunning failed commands, asking the user what the project could have answered, an error caught only in review, or redone work. If you cannot state its size (repeats, rough tokens or minutes), finish without a proposal.
-2. Pick the fix. Use the first option that applies:
-   - A rule a machine can check: have a lint, test, script, or CI check enforce it, and add one line saying when to run the command. If the script or rule does not exist yet, put its content in the reason.
-   - A repeated multi-step procedure: wrap it in one command and point to that command.
-   - A procedure that needs judgment: edit the sentence that covers it, or add one.
-   - No existing file fits and the procedure will recur: do not create a proposal. Suggest a new skill in your final reply with its name, when to use it, and its steps.
-3. Edit one existing file: the project root AGENTS.md or the matching .agents/skills/<name>/SKILL.md. Every line is read on every task, so when you add a line, remove one that is no longer needed if you can.
-
-Run the following commands from the project root {}. Replace <path> with the target's quoted project-relative path.
-
-{} draft --task {id} <path>
-
-The command prints an editable copy. Edit only that copy. Its parent directory name is the proposal ID.
-Submit the copy with a short title and a reason that states the waste and its size, how the change removes it, and how to confirm the effect.
-
-{} submit <proposal-id> --title '<title>' --reason '<waste, fix, and how to confirm>'
-
-Leave the proposal pending for the user to review. Finish the task after the retrospective.
-",
-        project.root.path().display(),
-        shell_quote(executable),
-        shell_quote(executable),
+        "Stop unless you can estimate wasted repeats, tokens, or minutes from the task just finished. Prefer a check or command. Propose at most one edit to the existing root AGENTS.md or a matching .agents/skills/<name>/SKILL.md.
+In {root}, use {ark} for both commands. Use a quoted project-relative path.
+draft --task {id} '<path>'
+Edit only the copy at the printed path.
+submit <same-id> --title '<short title>' --reason '<waste and size, fix, verification>'
+Leave pending for review.
+"
     );
     let store = Store::open(project)?;
     if !store.record_task(id, &task)? {

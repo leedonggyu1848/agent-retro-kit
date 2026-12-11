@@ -1,9 +1,10 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -37,25 +38,14 @@ fn run_ark(
     path_env: &Path,
     stdin_data: &str,
 ) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
+    Command::new(env!("CARGO_BIN_EXE_ark"))
         .args(args)
         .current_dir(root)
         .env("ARK_LAUNCHER", launcher)
         .env("PATH", path_env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if !stdin_data.is_empty() {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin_data.as_bytes())
-            .unwrap();
-    }
-    child.wait_with_output().unwrap()
+        .stdin(common::scripted_stdin(stdin_data))
+        .output()
+        .unwrap()
 }
 
 fn init_agent(root: &Path, agent: &str, launcher: &Path, path_env: &Path) {

@@ -1,5 +1,7 @@
+mod common;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -50,17 +52,13 @@ impl Project {
         input: &str,
         claude: bool,
     ) -> Output {
-        let mut stdin = tempfile::tempfile().unwrap();
-        stdin.write_all(input.as_bytes()).unwrap();
-        stdin.rewind().unwrap();
-
         let mut command = Command::new(executable);
         command
             .args(args)
             .current_dir(cwd)
             .env_remove("ARK_LAUNCHER")
             .env_remove("CLAUDE_PROJECT_DIR")
-            .stdin(stdin);
+            .stdin(common::scripted_stdin(input));
         if claude {
             command.env("CLAUDE_PROJECT_DIR", self.0.path());
         }

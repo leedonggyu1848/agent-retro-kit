@@ -1,7 +1,8 @@
+mod common;
+
 use std::fs;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -11,24 +12,13 @@ fn init(root: &Path, agent: &str, launcher: &Path, answer: &str) -> Output {
 }
 
 fn run(root: &Path, args: &[&str], launcher: &Path, answer: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ark"))
+    Command::new(env!("CARGO_BIN_EXE_ark"))
         .args(args)
         .current_dir(root)
         .env("ARK_LAUNCHER", launcher)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if !answer.is_empty() {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(answer.as_bytes())
-            .unwrap();
-    }
-    child.wait_with_output().unwrap()
+        .stdin(common::scripted_stdin(answer))
+        .output()
+        .unwrap()
 }
 
 const AGENT_CONFIGS: [(&str, &str); 3] = [

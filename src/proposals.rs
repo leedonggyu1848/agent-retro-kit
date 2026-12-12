@@ -1,3 +1,5 @@
+mod merge;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
@@ -54,7 +56,7 @@ impl Task {
 struct Proposal {
     task: Task,
     path: PathBuf,
-    /// The target as it was when the proposal was drafted. Empty for a new file.
+    /// Target snapshot used for the diff and expected before replacement. Empty for a new file.
     base: String,
     /// Whether the proposal creates a skill file that did not exist when it was drafted.
     /// Records written before new files could be proposed omit it.
@@ -99,7 +101,7 @@ struct Change {
     /// Unix seconds when a person last replaced `contents` with `ark edit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edited_at: Option<u64>,
-    /// The contents the agent submitted, kept when an edit or rebase first changes them.
+    /// The contents the agent submitted, kept when editing or merging first changes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submitted_contents: Option<String>,
 }
@@ -578,13 +580,7 @@ impl Store {
                     if !proposal.new_file && directory.ensure_no_recovery(id).is_ok() =>
                 {
                     proposal
-                        .existing_merge_applied(
-                            id,
-                            status,
-                            change,
-                            &directory.path().join(name),
-                            bytes,
-                        )
+                        .existing_merge(id, status, change, &directory.path().join(name), bytes)
                         .is_err_and(|error| error.is::<StaleProposal>())
                 }
                 _ => false,
@@ -739,11 +735,7 @@ impl Store {
             "the rebased proposal matches {}. Run `ark reject {id}` to dismiss it.",
             path.display()
         );
-        let State::Submitted { change, .. } = &mut record.proposal.state else {
-            unreachable!("pending proposals are submitted");
-        };
-        change.replace_contents(contents);
-        record.proposal.base = current;
+        record.proposal.update_base(current, contents);
         record.save()?;
         Ok(RebaseOutcome::Updated)
     }
@@ -768,18 +760,25 @@ impl Store {
                 path.display()
             ))
         })?;
-        if record
+        match record
             .proposal
-            .existing_merge_applied(id, status, change, &path, &current.contents)?
+            .existing_merge(id, status, change, &path, &current.contents)?
         {
-            return record.finish_merge();
+            ExistingMerge::Applied => return record.finish_merge(),
+            ExistingMerge::Disjoint { base, contents } => {
+                // Persist the exact before/after pair with Applying so retry and reject
+                // can use the same recovery path as an ordinary replacement.
+                record.proposal.update_base(base.to_owned(), contents);
+            }
+            ExistingMerge::Original => {}
         }
-
-        record.set_status(Status::Applying)?;
+        if status == Status::Pending {
+            record.set_status(Status::Applying)?;
+        }
         let (_, change) = record.pending(id)?;
         directory.replace_tracked(
             name,
-            Some(record.proposal.base.as_bytes()),
+            Some(&current.contents),
             change.contents.as_bytes(),
             id,
         )?;
@@ -895,28 +894,50 @@ impl Store {
     }
 }
 
+enum ExistingMerge<'a> {
+    Applied,
+    Original,
+    Disjoint { base: &'a str, contents: String },
+}
+
 impl Proposal {
-    /// Checks the whole file before replacement, including interrupted merges that already wrote it.
-    fn existing_merge_applied(
+    fn update_base(&mut self, base: String, contents: String) {
+        let State::Submitted { change, .. } = &mut self.state else {
+            unreachable!("pending proposals are submitted");
+        };
+        change.replace_contents(contents);
+        self.base = base;
+    }
+
+    fn existing_merge<'a>(
         &self,
         id: Uuid,
         status: Status,
         change: &Change,
         path: &Path,
-        current: &[u8],
-    ) -> Result<bool> {
+        current: &'a [u8],
+    ) -> Result<ExistingMerge<'a>> {
         if status == Status::Applying && current == change.contents.as_bytes() {
-            return Ok(true);
+            return Ok(ExistingMerge::Applied);
         }
         Project::validate_target(&self.path)?;
-        if current != self.base.as_bytes() {
-            return Err(StaleProposal(format!(
-                "{} changed since the proposal was drafted. Proposal {id} is still pending.",
-                path.display(),
-            ))
-            .into());
+        if current == self.base.as_bytes() {
+            return Ok(ExistingMerge::Original);
         }
-        Ok(false)
+        if status == Status::Pending
+            && let Ok(current) = std::str::from_utf8(current)
+            && let Some(contents) = merge::disjoint_merge(&self.base, current, &change.contents)
+        {
+            return Ok(ExistingMerge::Disjoint {
+                base: current,
+                contents,
+            });
+        }
+        Err(StaleProposal(format!(
+            "{} changed since the proposal was drafted. Proposal {id} is still pending.",
+            path.display(),
+        ))
+        .into())
     }
 
     /// Checks the contents proposed for a new skill. Edits of existing files are not checked.

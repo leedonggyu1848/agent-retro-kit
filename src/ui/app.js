@@ -186,6 +186,8 @@ async function selectProposal(id, focusChoice = false) {
     }
     warning.textContent = message;
     warning.hidden = !message;
+    if (message) byId("merge").setAttribute("aria-describedby", warning.id);
+    else byId("merge").removeAttribute("aria-describedby");
     byId("proposal-actions").hidden = !["pending", "applying"].includes(p.status);
     byId("detail-status").textContent = "";
     detail.hidden = false;

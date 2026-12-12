@@ -1419,6 +1419,12 @@ impl Ui {
         (status, serde_json::from_str(&body).unwrap())
     }
 
+    fn get_json(&self, path: &str) -> Value {
+        let (status, body) = self.get(path, &[self.token_header()]);
+        assert_eq!(status, 200, "{path}: {body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
     fn skills(&self) -> Vec<Value> {
         let (status, body) = self.get("/api/skills", &[("X-Ark-Token", self.token.clone())]);
         assert_eq!(status, 200, "{body}");
@@ -1713,9 +1719,22 @@ fn ui_reviews_and_creates_a_new_skill_and_refuses_to_overwrite_it() {
             .unwrap()
             .starts_with("--- /dev/null\n")
     );
+    let target = || ui.get_json(&format!("/api/targets/{NEW_SKILL}"));
+    let pending = target();
+    assert_eq!(pending["body"], "");
+    assert_eq!(
+        pending["proposals"][0]["ranges"],
+        json!([{"start": 0, "length": 0}])
+    );
+    assert_eq!(pending["proposals"][0]["stale"], false);
     assert!(!project.path(NEW_SKILL).exists());
 
     assert_eq!(ui.post("merge", &first).0, 200);
+    let created = target();
+    assert_eq!(created["body"], NEW_SKILL_TEXT);
+    assert_eq!(created["proposals"][0]["id"], second);
+    assert_eq!(created["proposals"][0]["stale"], false);
+    assert_eq!(ui.get_json("/api/targets")["targets"][0]["kind"], "skill");
     let (status, body) = ui.post("merge", &second);
     assert_eq!(status, 409, "{body}");
     assert_eq!(
@@ -1961,6 +1980,290 @@ fn set_record(project: &Project, id: &str, change: impl FnOnce(&mut Value)) {
     let mut state: Value = serde_json::from_str(&project.read(&record)).unwrap();
     change(&mut state);
     project.write(&record, &state.to_string());
+}
+
+#[test]
+fn ui_targets_count_submissions_and_recent_decisions_like_the_cli() {
+    const DOCS: &str = ".agents/skills/docs/SKILL.md";
+    const UNUSED: &str = ".claude/skills/unused/SKILL.md";
+    let project = Project::new();
+    project.write("AGENTS.md", "Run checks.\n");
+    project.write(DOCS, "Read the docs.\n");
+    project.write(UNUSED, "Legacy skill without frontmatter.\n");
+    let [root, docs, old, legacy, new] =
+        ["root", "docs", "old", "legacy", "new"].map(|key| project.task(key));
+    let ui = Ui::start(&project);
+    let targets = || {
+        ui.get_json("/api/targets")["targets"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(targets().len(), 2);
+    project.proposal(&root, "AGENTS.md", "Run all checks.\n", "All checks");
+    project.proposal(&docs, DOCS, "Read the API docs.\n", "API docs");
+    project.proposal(&old, DOCS, "Read the CLI docs.\n", "CLI docs");
+    project.proposal(&legacy, DOCS, "Read the guide.\n", "Guide");
+    project.proposal(&new, NEW_SKILL, NEW_SKILL_TEXT, "Release check");
+    assert_eq!(ui.post("merge", &docs).0, 200);
+    assert_eq!(ui.post("reject", &old).0, 200);
+    assert_eq!(ui.post("reject", &legacy).0, 200);
+    let now = unix_now();
+    set_record(&project, &docs, |record| {
+        record["submitted_at"] = json!(now - 500)
+    });
+    set_record(&project, &old, |record| {
+        record["submitted_at"] = json!(now - 32 * 86400);
+        record["processed_at"] = json!(now - 31 * 86400);
+    });
+    set_record(&project, &legacy, |record| {
+        record["submitted_at"] = json!(now - 30);
+        record.as_object_mut().unwrap().remove("processed_at");
+    });
+    let legacy_record = format!(".ark/proposals/{legacy}/proposal.json");
+    let before = project.read(&legacy_record);
+    let rows = targets();
+    assert_eq!(rows.len(), 4);
+    let row = |path| rows.iter().find(|row| row["path"] == path).unwrap();
+    let cli = stdout(project.run(&["stats"], ""));
+    for path in ["AGENTS.md", DOCS, NEW_SKILL] {
+        let counts = row(json!(path));
+        let [pending, merged, rejected] =
+            ["pending", "merged", "rejected"].map(|key| counts[key].as_u64().unwrap());
+        let total = pending + merged + rejected;
+        assert!(
+            cli.contains(&format!(
+                "{path}\t{total}\t{pending}\t{merged}\t{rejected}\t"
+            )),
+            "{cli}"
+        );
+    }
+    let docs = row(json!(DOCS));
+    assert_eq!(docs["latest_submitted_at"], now - 30);
+    assert_eq!(docs["merged_30d"], 1);
+    assert_eq!(docs["rejected_30d"], 0);
+    assert_eq!(docs["rejected"], 2);
+    assert_eq!(docs["kind"], "skill");
+    let root = row(json!("AGENTS.md"));
+    assert_eq!(root["kind"], "instruction");
+    assert_eq!(root["pending_titles"], json!(["All checks"]));
+    assert_eq!(row(json!(NEW_SKILL))["kind"], "new_skill");
+    assert_eq!(
+        row(json!(UNUSED)),
+        &json!({
+            "path": UNUSED, "kind": "skill", "pending": 0, "merged": 0, "rejected": 0,
+            "merged_30d": 0, "rejected_30d": 0, "pending_titles": [], "latest_submitted_at": null,
+        })
+    );
+    assert_eq!(project.read(&legacy_record), before);
+    let history = stdout(project.run(&["history", "--target", DOCS], ""));
+    assert_eq!(history.lines().count(), 3);
+    assert!(history.starts_with(&format!("unknown\trejected\t{legacy}")));
+    assert_eq!(project.read(DOCS), "Read the API docs.\n");
+    assert_eq!(ui.post("reject", &new).0, 200);
+    assert_eq!(
+        targets()
+            .iter()
+            .find(|row| row["path"] == NEW_SKILL)
+            .unwrap()["rejected_30d"],
+        1
+    );
+    assert_eq!(
+        ui.get_json(&format!("/api/targets/{NEW_SKILL}"))["body"],
+        ""
+    );
+    assert!(!project.path(NEW_SKILL).exists());
+}
+
+#[test]
+fn ui_target_detail_tracks_ranges_whole_file_conflicts_and_rebase() {
+    let project = Project::new();
+    let base = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    let first_edit = base.replace("one", "ONE");
+    let overlap_edit = format!("{first_edit}seven\n");
+    let other_edit = format!("{}seven\n", base.replace("six", "SIX"));
+    project.write("AGENTS.md", base);
+    let [first, overlap, disjoint] = ["first", "overlap", "disjoint"].map(|key| project.task(key));
+    let ui = Ui::start(&project);
+    project.proposal(&first, "AGENTS.md", &first_edit, "First line");
+    project.proposal(
+        &overlap,
+        "AGENTS.md",
+        &overlap_edit,
+        "First line and append",
+    );
+    project.proposal(&disjoint, "AGENTS.md", &other_edit, "Last line");
+    set_record(&project, &overlap, |r| {
+        r.as_object_mut().unwrap().remove("submitted_at");
+    });
+    set_record(&project, &first, |r| r["submitted_at"] = json!(1));
+    set_record(&project, &disjoint, |r| r["submitted_at"] = json!(2));
+    let detail = || ui.get_json("/api/targets/AGENTS.md");
+    let before = detail();
+    assert_eq!(before["body"], base);
+    let pending = before["proposals"].as_array().unwrap();
+    assert_eq!(pending.len(), 3);
+    for (entry, id) in pending.iter().zip([&overlap, &first, &disjoint]) {
+        assert_eq!(entry["id"], *id);
+        assert_eq!(entry["stale"], false);
+    }
+    assert_eq!(pending[0]["submitted_at"], Value::Null);
+    assert_eq!(
+        pending[0]["ranges"],
+        json!([{"start":1,"length":1},{"start":6,"length":0}])
+    );
+    assert_eq!(pending[1]["ranges"], json!([{"start": 1, "length": 1}]));
+    assert_eq!(pending[2]["ranges"], json!([{"start": 6, "length": 1}]));
+    assert_eq!(ui.post("merge", &first).0, 200);
+    let after = detail();
+    assert_eq!(after["body"], first_edit);
+    assert_eq!(project.read("AGENTS.md"), first_edit);
+    assert_eq!(after["proposals"].as_array().unwrap().len(), 2);
+    for (entry, id) in after["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([&overlap, &disjoint])
+    {
+        assert_eq!(entry["id"], *id);
+        assert_eq!(entry["stale"], true);
+        let (status, error) = ui.post("merge", id);
+        assert_eq!(status, 409);
+        assert!(
+            error["hint"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("ark rebase {id}"))
+        );
+    }
+    assert_eq!(detail(), after);
+    assert_eq!(ui.post("reject", &disjoint).0, 200);
+    stdout(project.run(&["rebase", &overlap], ""));
+    assert_eq!(detail()["proposals"][0]["stale"], false);
+    assert_eq!(ui.post("merge", &overlap).0, 200);
+    let final_body = overlap_edit;
+    assert_eq!(project.read("AGENTS.md"), final_body);
+    assert_eq!(
+        detail(),
+        json!({"path": "AGENTS.md", "body": final_body, "proposals": []})
+    );
+    assert!(stdout(project.run(&["stats"], "")).contains("AGENTS.md\t3\t0\t2\t1\t"));
+    let history = stdout(project.run(&["history"], ""));
+    for (status, id) in [
+        ("merged", first),
+        ("merged", overlap),
+        ("rejected", disjoint),
+    ] {
+        assert!(history.contains(&format!("\t{status}\t{id}\t")));
+    }
+}
+
+#[test]
+fn ui_target_stale_matches_interrupted_and_legacy_merge_checks() {
+    let project = Project::new();
+    project.write("AGENTS.md", "base");
+    let id = project.task("interrupted");
+    project.proposal(&id, "AGENTS.md", "applied", "Recover");
+    set_record(&project, &id, |r| r["status"] = json!("applying"));
+    let ui = Ui::start(&project);
+    let stale =
+        |path| ui.get_json(&format!("/api/targets/{path}"))["proposals"][0]["stale"].clone();
+
+    project.write("AGENTS.md", "external edit");
+    assert_eq!(stale("AGENTS.md"), true);
+    let marker = format!(".ark-{id}.tmp");
+    project.write(&marker, "saved version");
+    assert_eq!(stale("AGENTS.md"), false);
+    assert!(
+        ui.post("merge", &id).1["error"]
+            .as_str()
+            .unwrap()
+            .contains(&marker)
+    );
+    assert_eq!(project.read(&marker), "saved version");
+
+    // An interrupted legacy merge can finish only when the edit has already landed.
+    fs::remove_file(project.path(&marker)).unwrap();
+    set_record(&project, &id, |r| r["path"] = json!("CLAUDE.md"));
+    project.write("CLAUDE.md", "external edit");
+    assert_eq!(stale("CLAUDE.md"), false);
+    assert!(
+        ui.post("merge", &id).1["error"]
+            .as_str()
+            .unwrap()
+            .contains("supported instruction file path")
+    );
+    project.write("CLAUDE.md", "applied");
+    assert_eq!(stale("CLAUDE.md"), false);
+    assert_eq!(ui.post("merge", &id).0, 200);
+    assert_eq!(
+        ui.get_json("/api/targets/CLAUDE.md")["proposals"],
+        json!([])
+    );
+}
+
+#[test]
+fn ui_targets_validate_decoded_paths_and_enforce_the_api_guard() {
+    let project = Project::new();
+    project.task("guard");
+    let path = ".claude/skills/리 뷰/SKILL.md";
+    let raw = "---\nname: review\ndescription: Review.\n---\nBody.\n";
+    project.write(path, raw);
+    project.write("CLAUDE.md", "Legacy instructions.\n");
+    let ui = Ui::start(&project);
+    for route in ["/api/targets", "/api/targets/CLAUDE.md"] {
+        assert_eq!(ui.get(route, &[]).0, 403);
+        assert_eq!(
+            ui.get(
+                route,
+                &[
+                    ui.token_header(),
+                    ("Origin", "http://foreign.example".into())
+                ]
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            ui.request("POST", route, &[ui.origin_header(), ui.token_header()], "")
+                .0,
+            405
+        );
+    }
+    for path in [
+        "README.md",
+        "../AGENTS.md",
+        "%2FAGENTS.md",
+        ".agents/skills/%2e%2e/SKILL.md",
+        ".agents/skills/%00/SKILL.md",
+        "%FF",
+    ] {
+        assert_eq!(
+            ui.get(&format!("/api/targets/{path}"), &[ui.token_header()])
+                .0,
+            400,
+            "{path}"
+        );
+    }
+    let encoded = ".claude%2Fskills%2F%EB%A6%AC%20%EB%B7%B0%2FSKILL.md";
+    assert_eq!(
+        ui.get_json(&format!("/api/targets/{encoded}")),
+        json!({"path": path, "body": raw, "proposals": []})
+    );
+    assert_eq!(
+        ui.get_json("/api/targets/CLAUDE.md")["body"],
+        project.read("CLAUDE.md")
+    );
+    assert_eq!(
+        ui.get("/api/targets/AGENTS.md", &[ui.token_header()]).0,
+        404
+    );
+    let outside = Project::new();
+    outside.write("secret", "outside project");
+    symlink(outside.path("secret"), project.path("AGENTS.md")).unwrap();
+    let (status, body) = ui.get("/api/targets/AGENTS.md", &[ui.token_header()]);
+    assert_ne!(status, 200);
+    assert!(!body.contains("outside project"));
 }
 
 #[test]

@@ -688,6 +688,57 @@ fn merge_recovers_after_the_target_was_replaced() {
 }
 
 #[test]
+fn interrupted_disjoint_merge_recovers_from_the_saved_target_and_result() {
+    let project = Project::new();
+    let base = "Build.\r\nTest.";
+    let current = "Build locally.\r\nTest.";
+    let proposed = "Build.\r\nTest locally.";
+    let combined = "Build locally.\r\nTest locally.";
+    project.write("AGENTS.md", base);
+    let id = project.task("recover-disjoint");
+    project.proposal(&id, "AGENTS.md", proposed, "Document testing");
+    project.write("AGENTS.md", current);
+    stdout(project.run(&["merge", &id], ""));
+    assert_eq!(project.read("AGENTS.md"), combined);
+
+    let record = format!(".ark/proposals/{id}/proposal.json");
+    let mut saved = read_record(&project.path(&record));
+    assert_eq!(saved["base"], current);
+    assert_eq!(saved["contents"], combined);
+    assert_eq!(saved["submitted_contents"], proposed);
+    saved["status"] = json!("applying");
+    saved.as_object_mut().unwrap().remove("processed_at");
+    for (target, action, expected_target, expected_status) in [
+        (current, "merge", combined, "merged"),
+        (combined, "merge", combined, "merged"),
+        (current, "reject", current, "rejected"),
+        (combined, "reject", combined, "merged"),
+    ] {
+        project.write(&record, &saved.to_string());
+        project.write("AGENTS.md", target);
+        let output = project.run(&[action, &id], "");
+        if action == "reject" && target == combined {
+            assert!(stderr(output).contains("already merged"));
+        } else {
+            stdout(output);
+        }
+        assert_eq!(project.read("AGENTS.md"), expected_target);
+        assert_eq!(
+            read_record(&project.path(&record))["status"],
+            expected_status
+        );
+    }
+
+    // A retry may use only the saved pair, even if the next change is disjoint.
+    let later = format!("Preface.\r\n{current}");
+    project.write("AGENTS.md", &later);
+    project.write(&record, &saved.to_string());
+    assert!(stderr(project.run(&["merge", &id], "")).contains("changed since"));
+    assert_eq!(project.read("AGENTS.md"), later);
+    assert_eq!(project.read(&record), saved.to_string());
+}
+
+#[test]
 fn portable_retro_creates_a_reviewable_proposal_without_installation() {
     let project = Project::new();
     let path = ".agents/skills/release/SKILL.md";
@@ -2076,12 +2127,12 @@ fn ui_targets_count_submissions_and_recent_decisions_like_the_cli() {
 }
 
 #[test]
-fn ui_target_detail_tracks_ranges_whole_file_conflicts_and_rebase() {
+fn ui_target_detail_identifies_conflicts_and_merges_disjoint_edits() {
     let project = Project::new();
     let base = "one\ntwo\nthree\nfour\nfive\nsix\n";
     let first_edit = base.replace("one", "ONE");
     let overlap_edit = format!("{first_edit}seven\n");
-    let other_edit = format!("{}seven\n", base.replace("six", "SIX"));
+    let other_edit = base.replace("four", "FOUR");
     project.write("AGENTS.md", base);
     let [first, overlap, disjoint] = ["first", "overlap", "disjoint"].map(|key| project.task(key));
     let ui = Ui::start(&project);
@@ -2113,48 +2164,47 @@ fn ui_target_detail_tracks_ranges_whole_file_conflicts_and_rebase() {
         json!([{"start":1,"length":1},{"start":6,"length":0}])
     );
     assert_eq!(pending[1]["ranges"], json!([{"start": 1, "length": 1}]));
-    assert_eq!(pending[2]["ranges"], json!([{"start": 6, "length": 1}]));
+    assert_eq!(pending[2]["ranges"], json!([{"start": 4, "length": 1}]));
     assert_eq!(ui.post("merge", &first).0, 200);
     let after = detail();
     assert_eq!(after["body"], first_edit);
     assert_eq!(project.read("AGENTS.md"), first_edit);
     assert_eq!(after["proposals"].as_array().unwrap().len(), 2);
-    for (entry, id) in after["proposals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip([&overlap, &disjoint])
-    {
-        assert_eq!(entry["id"], *id);
-        assert_eq!(entry["stale"], true);
-        let (status, error) = ui.post("merge", id);
-        assert_eq!(status, 409);
-        assert!(
-            error["hint"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("ark rebase {id}"))
-        );
-    }
+    assert_eq!(after["proposals"][0]["id"], overlap);
+    assert_eq!(after["proposals"][0]["stale"], true);
+    assert_eq!(after["proposals"][1]["id"], disjoint);
+    assert_eq!(after["proposals"][1]["stale"], false);
+    let overlap_record = format!(".ark/proposals/{overlap}/proposal.json");
+    let pending_record = project.read(&overlap_record);
+    let (status, error) = ui.post("merge", &overlap);
+    assert_eq!(status, 409);
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("ark rebase {overlap}"))
+    );
     assert_eq!(detail(), after);
-    assert_eq!(ui.post("reject", &disjoint).0, 200);
+    assert_eq!(project.read(&overlap_record), pending_record);
+
+    assert_eq!(ui.post("merge", &disjoint).0, 200);
+    assert_eq!(detail()["body"], first_edit.replace("four", "FOUR"));
+    let list = stdout(project.run(&["list"], ""));
+    assert!(list.contains(&overlap) && !list.contains(&disjoint));
+    assert!(stdout(project.run(&["stats"], "")).contains("AGENTS.md\t3\t1\t2\t0\t"));
     stdout(project.run(&["rebase", &overlap], ""));
     assert_eq!(detail()["proposals"][0]["stale"], false);
     assert_eq!(ui.post("merge", &overlap).0, 200);
-    let final_body = overlap_edit;
+    let final_body = overlap_edit.replace("four", "FOUR");
     assert_eq!(project.read("AGENTS.md"), final_body);
     assert_eq!(
         detail(),
         json!({"path": "AGENTS.md", "body": final_body, "proposals": []})
     );
-    assert!(stdout(project.run(&["stats"], "")).contains("AGENTS.md\t3\t0\t2\t1\t"));
+    assert!(stdout(project.run(&["stats"], "")).contains("AGENTS.md\t3\t0\t3\t0\t"));
     let history = stdout(project.run(&["history"], ""));
-    for (status, id) in [
-        ("merged", first),
-        ("merged", overlap),
-        ("rejected", disjoint),
-    ] {
-        assert!(history.contains(&format!("\t{status}\t{id}\t")));
+    for id in [first, overlap, disjoint] {
+        assert!(history.contains(&format!("\tmerged\t{id}\t")));
     }
 }
 
@@ -2663,15 +2713,15 @@ fn edit_cleans_up_a_removed_file_and_keeps_text_that_is_not_utf8() {
 }
 
 #[test]
-fn rebase_lets_two_non_overlapping_proposals_merge_in_order() {
+fn rebase_resolves_a_disjoint_edit_with_ambiguous_repeated_lines() {
     let project = Project::new();
-    project.write("AGENTS.md", "Build.\n\nTest.\n");
+    project.write("AGENTS.md", "Build.\nBuild.\n\nTest.\n");
     let first = project.task("first");
     let second = project.task("second");
-    let first_contents = "Build with cargo.\n\nTest.\n";
-    let submitted = "Build.\n\nTest with cargo.\n";
-    let merged = "Build with cargo.\n\nTest with cargo.\n";
-    project.proposal(&first, "AGENTS.md", first_contents, "Build with cargo");
+    let first_contents = "Build.\n\nTest.\n";
+    let submitted = "Build.\nBuild.\n\nTest with cargo.\n";
+    let merged = "Build.\n\nTest with cargo.\n";
+    project.proposal(&first, "AGENTS.md", first_contents, "Remove duplicate");
     project.proposal(&second, "AGENTS.md", submitted, "Test with cargo");
 
     stdout(project.run(&["merge", &first], ""));
@@ -3109,18 +3159,19 @@ fn merge_and_reject_take_several_ids_and_report_each() {
 }
 
 #[test]
-fn merging_a_target_selection_stops_later_proposals_for_the_same_file() {
+fn merging_a_target_selection_continues_after_a_conflict_in_the_same_file() {
     let project = Project::new();
-    project.write("AGENTS.md", "Run checks.\n");
+    project.write("AGENTS.md", "Run checks.\nBuild.\n");
     project.write(".agents/skills/docs/SKILL.md", "Read the docs.\n");
-    let ids = ["same-a", "same-b", "same-c"].map(|key| project.task(key));
-    let mut same = [ids[0].clone(), ids[1].clone()];
+    let ids = ["same-a", "same-b", "same-c", "docs"].map(|key| project.task(key));
+    let mut same = [&ids[0], &ids[1], &ids[2]];
     same.sort();
-    let [first, second] = &same;
-    project.proposal(first, "AGENTS.md", "Run cargo test.\n", "First");
-    project.proposal(second, "AGENTS.md", "Run cargo check.\n", "Second");
+    let [first, second, third] = same;
+    project.proposal(first, "AGENTS.md", "Run cargo test.\nBuild.\n", "First");
+    project.proposal(second, "AGENTS.md", "Run cargo check.\nBuild.\n", "Second");
+    project.proposal(third, "AGENTS.md", "Run checks.\nBuild locally.\n", "Third");
     project.proposal(
-        &ids[2],
+        &ids[3],
         ".agents/skills/docs/SKILL.md",
         "Read twice.\n",
         "Docs",
@@ -3131,12 +3182,12 @@ fn merging_a_target_selection_stops_later_proposals_for_the_same_file() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "Selected 2 proposals:\n\
+            "Selected 3 proposals:\n\
              {first}\tFirst\tAGENTS.md\n\
              {second}\tSecond\tAGENTS.md\n\
-             2 proposals target AGENTS.md. Only the first, {first}, will be merged. \
-             The rest will stay pending until you run `ark rebase` on them.\n\
-             Merged {first} into AGENTS.md.\n"
+             {third}\tThird\tAGENTS.md\n\
+             3 proposals target AGENTS.md. Merging in order. Overlapping or ambiguous changes stay pending.\n\
+             Merged {first} into AGENTS.md.\nMerged {third} into AGENTS.md.\n"
         )
     );
     let root = project.path("").canonicalize().unwrap();
@@ -3145,15 +3196,21 @@ fn merging_a_target_selection_stops_later_proposals_for_the_same_file() {
         format!(
             "ark: {}/AGENTS.md changed since the proposal was drafted. Proposal {second} is still pending. \
              Run `ark rebase {second}` to update it, then merge it again.\n\
-             ark: 1 of 2 proposals was not merged: {second}\n",
+             ark: 1 of 3 proposals was not merged: {second}\n",
             root.display()
         )
     );
-    assert_eq!(project.read("AGENTS.md"), "Run cargo test.\n");
+    assert_eq!(
+        project.read("AGENTS.md"),
+        "Run cargo test.\nBuild locally.\n"
+    );
     assert!(stdout(project.run(&["show", first], "")).contains("[merged]"));
     let list = stdout(project.run(&["list"], ""));
     assert!(
-        list.contains(second.as_str()) && list.contains(&ids[2]) && !list.contains(first.as_str())
+        list.contains(second.as_str())
+            && list.contains(&ids[3])
+            && !list.contains(third)
+            && !list.contains(first.as_str())
     );
     let record = project.read(&format!(".ark/proposals/{second}/proposal.json"));
     assert!(record.contains("\"status\":\"pending\""));

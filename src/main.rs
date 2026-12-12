@@ -390,22 +390,17 @@ fn process(project: &Project, action: Action, selection: Selection) -> Result<Ex
     Ok(ExitCode::FAILURE)
 }
 
-/// Warns that later proposals for a target will stop once the first one changes it.
+/// Explains the order and conflict handling before a batch merge is confirmed.
 fn print_shared_targets(proposals: &[PendingProposal]) {
-    let mut targets = BTreeMap::<PathBuf, Vec<Uuid>>::new();
+    let mut targets = BTreeMap::<PathBuf, usize>::new();
     for proposal in proposals {
-        targets
-            .entry(normalize_target(&proposal.path))
-            .or_default()
-            .push(proposal.id);
+        *targets.entry(normalize_target(&proposal.path)).or_default() += 1;
     }
-    for (path, ids) in targets.iter().filter(|(_, ids)| ids.len() > 1) {
+    for (path, count) in targets.into_iter().filter(|(_, count)| *count > 1) {
         println!(
-            "{} target {}. Only the first, {}, will be merged. \
-             The rest will stay pending until you run `ark rebase` on them.",
-            plural(ids.len()),
-            path.display(),
-            ids[0]
+            "{} target {}. Merging in order. Overlapping or ambiguous changes stay pending.",
+            plural(count),
+            path.display()
         );
     }
 }

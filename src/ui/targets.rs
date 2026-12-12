@@ -95,7 +95,7 @@ pub(super) fn detail(project: &Project, encoded_path: &str) -> Reply {
     match Store::target_detail(project, path) {
         Ok(Some(detail)) => json_reply(
             200,
-            json!({ "path": path, "body": detail.body, "proposals": detail.proposals }),
+            json!({ "path": path, "exists": detail.exists, "body": detail.body, "proposals": detail.proposals }),
         ),
         Ok(None) => json_error(404, "Target file does not exist"),
         Err(error) => read_error(error),

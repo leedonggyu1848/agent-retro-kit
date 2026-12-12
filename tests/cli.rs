@@ -1764,6 +1764,7 @@ fn ui_reviews_and_creates_a_new_skill_and_refuses_to_overwrite_it() {
     assert_eq!(status, 200, "{body}");
     let detail: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(detail["new_file"], true);
+    assert_eq!(detail["new_file_source"], NEW_SKILL_TEXT);
     assert!(
         detail["diff"]
             .as_str()
@@ -1919,6 +1920,7 @@ fn ui_lists_project_skills_and_reports_frontmatter_errors() {
         "Expected key: value on frontmatter line 2"
     );
     assert_eq!(skills[0]["body"], "# Still readable\n");
+    assert_eq!(skills[0]["error_line"], 2);
     assert_eq!(skills[1]["path"], ".agents/skills/missing/SKILL.md");
     assert_eq!(skills[1]["error"], "Missing frontmatter");
     assert_eq!(skills[1]["body"], "# Missing frontmatter\n");
@@ -2199,13 +2201,45 @@ fn ui_target_detail_identifies_conflicts_and_merges_disjoint_edits() {
     assert_eq!(project.read("AGENTS.md"), final_body);
     assert_eq!(
         detail(),
-        json!({"path": "AGENTS.md", "body": final_body, "proposals": []})
+        json!({"path": "AGENTS.md", "exists": true, "body": final_body, "proposals": []})
     );
     assert!(stdout(project.run(&["stats"], "")).contains("AGENTS.md\t3\t0\t3\t0\t"));
     let history = stdout(project.run(&["history"], ""));
     for id in [first, overlap, disjoint] {
         assert!(history.contains(&format!("\tmerged\t{id}\t")));
     }
+}
+
+#[test]
+fn ui_maps_proposal_ranges_to_current_lines_and_keeps_a_deleted_target_reviewable() {
+    let project = Project::new();
+    let path = "AGENTS.md";
+    project.write(path, "header\nold\nkeep\nremove\n");
+    let id = project.task("shift");
+    project.proposal(&id, path, "header\nproposed\nkeep\n", "Review two lines");
+    project.write(path, "intro\nheader\ncurrent\nkeep\n");
+    let ui = Ui::start(&project);
+    let target = || ui.get_json("/api/targets/AGENTS.md");
+    let detail = target();
+    let entry = &detail["proposals"][0];
+    assert_eq!(entry["stale"], true);
+    assert_eq!(
+        entry["ranges"],
+        json!([{"start": 2, "length": 1}, {"start": 4, "length": 1}])
+    );
+    assert_eq!(entry["current_ranges"], json!([{"start": 3, "length": 1}]));
+
+    fs::remove_file(project.path(path)).unwrap();
+    let missing = target();
+    assert_eq!(missing["exists"], false);
+    assert_eq!(missing["proposals"][0]["id"], id);
+    let (status, error) = ui.post("merge", &id);
+    assert_eq!(status, 409);
+    assert!(error.get("hint").is_none());
+    assert_eq!(target(), missing);
+    assert_eq!(ui.post("reject", &id).0, 200);
+    assert_eq!(target()["proposals"], json!([]));
+    assert!(!project.path(path).exists());
 }
 
 #[test]
@@ -2298,7 +2332,7 @@ fn ui_targets_validate_decoded_paths_and_enforce_the_api_guard() {
     let encoded = ".claude%2Fskills%2F%EB%A6%AC%20%EB%B7%B0%2FSKILL.md";
     assert_eq!(
         ui.get_json(&format!("/api/targets/{encoded}")),
-        json!({"path": path, "body": raw, "proposals": []})
+        json!({"path": path, "exists": true, "body": raw, "proposals": []})
     );
     assert_eq!(
         ui.get_json("/api/targets/CLAUDE.md")["body"],
@@ -3679,6 +3713,7 @@ fn submitted_new_skill_with_bom_and_crlf_renders_in_ui_and_protects_pending_stat
             "description": null,
             "body": "Still readable.\n",
             "error": "Duplicate frontmatter field name",
+            "error_line": 3,
         })
     );
     assert_eq!(

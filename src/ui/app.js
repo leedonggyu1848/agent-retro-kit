@@ -22,7 +22,7 @@ async function api(path, selection) {
   const response = await fetch(path, options);
   const data = await response.json();
   if (!response.ok) {
-    throw new Error([data.error || response.statusText, data.hint].filter(Boolean).join(" "));
+    throw Object.assign(new Error(data.error || response.statusText), { status: response.status, hint: data.hint });
   }
   return data;
 }
@@ -34,95 +34,230 @@ function submissionTime(seconds) {
     : date.toISOString().replace("T", " ").replace(".000Z", "");
 }
 
-async function loadProposals(version) {
-  const status = document.getElementById("status");
-  const table = document.getElementById("proposals");
-  const body = table.querySelector("tbody");
+const targetApi = (path) => api("/api/targets/" + encodeURIComponent(path));
+const proposalApi = (id) => api("/api/proposals/" + encodeURIComponent(id));
+const positions = (proposal) => proposal.current_ranges ?? proposal.ranges;
+let currentFile = null;
+let selectionVersion = 0;
+
+function sourceLines(source) {
+  if (!source) return [];
+  const lines = source.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+// Insertions use the gap after 'start'. At the top of a file the first line is its anchor.
+function lineMarks(proposals, lineCount) {
+  const marks = new Map();
+  for (const proposal of proposals) {
+    if (proposal.new_file) continue;
+    const touched = new Set();
+    for (const { start, length } of positions(proposal)) {
+      const first = Math.max(1, start);
+      const last = Math.min(lineCount, first + Math.max(1, length) - 1);
+      for (let n = first; n <= last; n++) touched.add(n);
+    }
+    for (const n of touched) {
+      const mark = marks.get(n) || { count: 0, stale: false };
+      mark.count++;
+      mark.stale ||= proposal.stale;
+      marks.set(n, mark);
+    }
+  }
+  return marks;
+}
+
+function renderSource(panel, source, proposals, errorLine, emptyText) {
+  const lines = sourceLines(source);
+  const marks = lineMarks(proposals, lines.length);
+  const fragment = document.createDocumentFragment();
+  for (const [index, content] of lines.entries()) {
+    const number = index + 1;
+    const row = element("div", null, "source-line");
+    row.dataset.line = number;
+    row.tabIndex = -1;
+    const gutter = element("span", number, "line-no");
+    gutter.setAttribute("aria-label", "Line " + number);
+    row.append(gutter, element("code", content || " "));
+    const mark = marks.get(number);
+    const labels = [];
+    if (mark) labels.push(proposalCount(mark.count));
+    if (mark?.stale) labels.push("⚠ stale");
+    if (errorLine === number) labels.push("⚠ parse error");
+    if (labels.length) {
+      row.classList.add(mark?.stale || errorLine === number ? "flagged" : "marked");
+      row.append(element("span", labels.join(" · "), "line-note"));
+    }
+    fragment.append(row);
+  }
+  panel.replaceChildren(lines.length ? fragment : element("p", emptyText, "empty"));
+}
+
+function overlaps(left, right) {
+  // In zero-based, half-open coordinates an insertion also touches either boundary.
+  const start = range => range.start - (range.length ? 1 : 0);
+  const leftEnd = start(left) + left.length;
+  const rightEnd = start(right) + right.length;
+  if (left.length && right.length) return start(left) < rightEnd && start(right) < leftEnd;
+  return start(left) <= rightEnd && start(right) <= leftEnd;
+}
+
+function selectedProposal() {
+  return currentFile?.proposals.find(p => p.id === selectedId);
+}
+
+function jumpLine() {
+  const proposal = selectedProposal();
+  const range = proposal && !proposal.new_file && positions(proposal)[0];
+  return range ? byId("file-source").querySelector('[data-line="' + Math.max(1, range.start) + '"]') : null;
+}
+
+function renderQueue(file) {
+  const nodes = file.proposals.map(p => {
+    const item = element("li");
+    const button = element("button");
+    button.type = "button";
+    button.dataset.id = p.id;
+    button.append(element("strong", p.title));
+    const state = p.stale ? "⚠ Stale" : p.new_file ? "New file" : "Pending";
+    button.append(element("span", state + " · " + p.id.slice(0, 8), p.stale ? "stale-text" : "note"));
+    button.addEventListener("click", () => selectProposal(p.id));
+    item.append(button);
+    return item;
+  });
+  byId("proposals").replaceChildren(...nodes);
+}
+
+function proposalsOverlap(selected, other) {
+  if (selected.new_file || other.new_file) return false;
+  const ranges = selected.base_group === other.base_group ? p => p.ranges : positions;
+  return ranges(selected).some(left => ranges(other).some(right => overlaps(left, right)));
+}
+
+function renderDiff(diff) {
+  const panel = byId("proposal-diff");
+  if (!diff) {
+    panel.textContent = "No changes.";
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  const lines = diff.split("\n");
+  for (const [index, line] of lines.entries()) {
+    let style = "";
+    if (index > 1 && line.startsWith("+")) style = "diff-add";
+    if (index > 1 && line.startsWith("-")) style = "diff-remove";
+    fragment.append(element("span", line + (index < lines.length - 1 ? "\n" : ""), style));
+  }
+  panel.replaceChildren(fragment);
+}
+
+async function selectProposal(id, focusChoice = false) {
+  const request = ++selectionVersion;
+  const version = generation;
+  selectedId = id;
+  detail.hidden = true;
+  for (const button of byId("proposals").querySelectorAll("button")) {
+    if (button.dataset.id === id) {
+      button.setAttribute("aria-current", "true");
+      if (focusChoice) button.focus();
+    } else button.removeAttribute("aria-current");
+  }
+  byId("jump").hidden = !jumpLine();
+  byId("detail-status").textContent = id ? "Loading proposal…" : "No proposal selected.";
+  if (!id) return;
   try {
-    const data = await api("/api/proposals");
-    if (generation !== version) return;
-    const proposals = data.proposals.filter((entry) => entry.path === filePath);
-    body.replaceChildren();
-    for (const proposal of proposals) {
-      const row = document.createElement("tr");
-      const id = row.insertCell();
-      id.textContent = proposal.id;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = proposal.title;
-      button.addEventListener("click", () => showProposal(proposal.id));
-      row.insertCell().append(button);
-      row.insertCell().textContent = proposal.path;
-      row.insertCell().textContent = submissionTime(proposal.submitted_at);
-      body.append(row);
+    const p = await proposalApi(id);
+    if (request !== selectionVersion || generation !== version) return;
+    byId("proposal-title").textContent = p.title;
+    byId("proposal-id").textContent = p.id;
+    byId("proposal-state").textContent =
+      [p.status, p.new_file && "new file", p.edited && "edited", selectedProposal().stale && "⚠ stale"].filter(Boolean).join(" · ");
+    byId("proposal-submitted").textContent = submissionTime(p.submitted_at);
+    byId("proposal-reason").textContent = p.reason;
+    renderDiff(p.diff);
+    const warning = byId("overlap");
+    const other = currentFile.proposals.filter(other => other.id !== id);
+    let message = "";
+    if (p.new_file && currentFile.exists) message = "This path already exists. Review the current file before merging.";
+    else if (p.new_file && other.some(entry => entry.new_file)) message = "These proposals create the same file. Only one can create it.";
+    else if (other.some(entry => proposalsOverlap(selectedProposal(), entry))) {
+      message = "Overlapping changes. Merging one proposal may require rebasing the other.";
     }
-    table.hidden = proposals.length === 0;
-    status.textContent = table.hidden ? "No pending proposals." : "";
-    if (!proposals.some((proposal) => proposal.id === selectedId)) {
-      selectedId = null;
-      detail.hidden = true;
-    }
+    warning.textContent = message;
+    warning.hidden = !message;
+    byId("proposal-actions").hidden = !["pending", "applying"].includes(p.status);
+    byId("detail-status").textContent = "";
+    detail.hidden = false;
   } catch (error) {
-    if (generation !== version) return;
-    table.hidden = true;
-    status.textContent = `Could not load proposals: ${error.message}`;
+    if (request === selectionVersion && generation === version) byId("detail-status").textContent = error.message;
   }
 }
 
-async function showProposal(id) {
-  const version = generation;
+async function loadFile(version, preferredId) {
   review.disabled = true;
   detail.hidden = true;
-  selectedId = null;
-  reviewResult.textContent = "Loading proposal…";
   try {
-    const proposal = await api(`/api/proposals/${encodeURIComponent(id)}`);
-    if (generation !== version) return;
-    selectedId = proposal.id;
-    const title = document.getElementById("proposal-title");
-    title.textContent = proposal.title;
-    document.getElementById("proposal-path").textContent = proposal.path;
-    const state = [proposal.status];
-    if (proposal.new_file) state.push("new file");
-    if (proposal.edited) state.push("edited");
-    document.getElementById("proposal-state").textContent = state.join(", ");
-    document.getElementById("proposal-submitted").textContent = submissionTime(proposal.submitted_at);
-    document.getElementById("proposal-reason").textContent = proposal.reason;
-    document.getElementById("proposal-diff").textContent = proposal.diff || "No changes.";
-    document.getElementById("proposal-actions").hidden =
-      proposal.status !== "pending" && proposal.status !== "applying";
-    detail.hidden = false;
-    reviewResult.textContent = "";
-    title.focus();
+    const file = await targetApi(filePath);
+    if (version !== generation) return;
+    currentFile = file;
+    const pending = file.proposals.length;
+    byId("status").textContent = pending ? pending + " pending · Submission order" : "No pending proposals.";
+    const empty = file.exists ? "This file is empty." : "No file at this path.";
+    renderSource(byId("file-source"), file.body, file.proposals, null, empty);
+    renderQueue(file);
+    byId("back-overview").hidden = pending !== 0;
+    const commands = file.proposals.filter(p => p.stale).map(p => "ark rebase " + p.id);
+    byId("commands").textContent = commands.join("\n");
+    byId("rebase").hidden = !commands.length;
+    byId("copy-status").textContent = "";
+    const selection = file.proposals.find(p => p.id === preferredId) || file.proposals[0];
+    await selectProposal(selection?.id ?? null);
   } catch (error) {
     if (generation !== version) return;
-    reviewResult.textContent = `Could not load proposal: ${error.message}`;
+    currentFile = null;
+    selectedId = null;
+    byId("status").textContent = "Could not load file: " + error.message;
+    for (const id of ["proposals", "file-source", "detail-status"]) byId(id).replaceChildren();
+    for (const id of ["rebase", "jump", "back-overview"]) byId(id).hidden = true;
   } finally {
     if (generation === version) review.disabled = false;
   }
 }
 
 async function processProposal(action) {
+  if (review.disabled || !selectedId || detail.hidden || byId("proposal-actions").hidden) return;
   const version = generation;
-  if (selectedId === null) {
-    return;
-  }
+  const id = selectedId;
+  const before = currentFile.proposals.length;
   review.disabled = true;
   reviewResult.textContent = action === "merge" ? "Merging…" : "Rejecting…";
+  let message;
+  let success = false;
   try {
-    const { message } = await api(`/api/proposals/${action}`, { id: selectedId });
-    if (generation !== version) return;
-    selectedId = null;
-    detail.hidden = true;
-    reviewResult.textContent = message;
+    ({ message } = await api("/api/proposals/" + action, { id }));
+    success = true;
   } catch (error) {
-    if (generation !== version) return;
-    reviewResult.textContent = `Could not ${action} proposal: ${error.message}`;
+    message = "Could not " + action + " proposal: " + error.message;
+    if (error.status === 409 && error.hint) message += "\n" + error.hint;
   }
-  await loadProposals(version);
-  if (generation === version) {
-    review.disabled = false;
-    reviewResult.focus();
+  if (version !== generation) return;
+  await loadFile(version, id);
+  if (version !== generation) return;
+  reviewResult.textContent = success && currentFile
+    ? message + "\n" + filePath + " pending " + before + " → " + currentFile.proposals.length
+    : message;
+  reviewResult.focus();
+}
+
+async function copyCommands() {
+  if (byId("rebase").hidden || review.disabled) return;
+  const version = generation;
+  try {
+    await navigator.clipboard.writeText(byId("commands").textContent);
+    if (generation === version) byId("copy-status").textContent = "Copied.";
+  } catch {
+    if (generation === version) byId("copy-status").textContent = "Copy unavailable. Select and copy the commands above.";
   }
 }
 
@@ -265,69 +400,112 @@ async function loadMap(version) {
   }
 }
 
-function skillUrl(path) {
-  return "#/skills?" + new URLSearchParams({ path });
+function skillUrl(path, proposal) {
+  const query = new URLSearchParams({ path });
+  if (proposal) query.set("proposal", proposal);
+  return "#/skills?" + query;
 }
 
-function skillItem(skill, selected) {
-  const item = element("li");
-  const details = element("details");
-  const summary = element("summary");
-  summary.append(element("strong", skill.name ?? "Skill metadata unavailable"), element("code", skill.path));
-  const description = element("p", skill.error ?? skill.description, skill.error ? "error" : "");
-  description.tabIndex = -1;
-  const body = element("pre", skill.body || "No body to display.");
-  details.append(summary, description, body);
-  details.open = selected;
-  item.append(details);
-  return item;
-}
-
-async function loadSkills(version, overview, path) {
-  const status = byId(overview ? "health-status" : "skills-status");
-  const list = byId(overview ? "health" : "skills");
+async function loadHealth(version) {
+  const status = byId("health-status");
+  const list = byId("health");
   list.replaceChildren();
   status.textContent = "Loading skills…";
-  if (overview) {
-    byId("error-count").textContent = "…";
-    byId("skill-count").textContent = "";
-  }
+  byId("error-count").textContent = "…";
+  byId("skill-count").textContent = "";
   try {
     const { skills } = await api("/api/skills");
     if (version !== generation) return;
     status.textContent = skills.length ? "" : "No project skills found.";
-    if (overview) {
-      byId("error-count").textContent = skills.filter((skill) => skill.error).length;
-      byId("skill-count").textContent = skills.length === 1 ? "1 project skill" : skills.length + " project skills";
-      for (const skill of skills) {
-        const row = element("li");
-        const state = link(skill.error ? "Error" : "Healthy", skillUrl(skill.path));
-        state.className = skill.error ? "error" : "healthy";
-        state.setAttribute("aria-label", state.textContent + " · " + skill.path);
-        row.append(element("code", skill.path), state);
-        list.append(row);
-      }
-    } else {
-      for (const skill of skills) list.append(skillItem(skill, skill.path === path));
-      const selected = list.querySelector("details[open] p");
-      if (selected) selected.focus();
-      else if (path) status.textContent = "Skill not found: " + path;
+    byId("error-count").textContent = skills.filter(skill => skill.error).length;
+    byId("skill-count").textContent = skills.length === 1 ? "1 project skill" : skills.length + " project skills";
+    for (const skill of skills) {
+      const row = element("li");
+      const state = link(skill.error ? "Error" : "Healthy", skillUrl(skill.path));
+      state.className = skill.error ? "error" : "healthy";
+      state.setAttribute("aria-label", state.textContent + " · " + skill.path);
+      row.append(element("code", skill.path), state);
+      list.append(row);
     }
   } catch (error) {
     if (version !== generation) return;
     status.textContent = "Could not load skills: " + error.message;
-    if (overview) byId("error-count").textContent = "—";
+    byId("error-count").textContent = "—";
+  }
+}
+
+function skillTile(skill, selected) {
+  const item = element("li");
+  const tile = link("", skillUrl(skill.path, skill.id));
+  if (skill === selected) tile.setAttribute("aria-current", "true");
+  const state = skill.id ? "New skill proposal" : skill.error ? (skill.error_line ? "⚠ Parse error" : "⚠ Read error") : "✓ Healthy";
+  tile.append(element("span", state, skill.error ? "stale-text" : "kind"),
+    element("strong", skill.title || skill.name || skill.path.split("/").at(-2)),
+    element("code", skill.path));
+  item.append(tile);
+  return item;
+}
+
+async function loadSkills(version, path, id) {
+  const status = byId("skills-status");
+  const list = byId("skills");
+  list.replaceChildren();
+  byId("skill-detail").hidden = true;
+  status.textContent = "Loading skills…";
+  try {
+    const [{ skills }, { proposals }] = await Promise.all([api("/api/skills"), api("/api/proposals")]);
+    if (version !== generation) return;
+    const entries = skills.concat(proposals.filter(p => p.new_file));
+    const skill = path ? entries.find(s => s.path === path && (!id || s.id === id)) : entries[0];
+    list.replaceChildren(...entries.map(s => skillTile(s, skill)));
+    if (!skill) {
+      status.textContent = path ? "Skill not found: " + path : "No project skills found.";
+      return;
+    }
+    const proposed = Boolean(skill.id);
+    byId("skill-title").textContent = skill.title || skill.name || "Skill metadata unavailable";
+    byId("skill-path").textContent = skill.path;
+    const message = byId("skill-message");
+    message.className = skill.error ? "warning" : "note";
+    message.textContent = skill.error || skill.description || "New skill proposal";
+    byId("skill-source-title").textContent = proposed ? "Proposed Markdown" : "Markdown source";
+    const source = byId("skill-source");
+    source.replaceChildren();
+    const reviewLink = byId("skill-review");
+    reviewLink.href = fileUrl(skill.path) + (proposed ? "?proposal=" + encodeURIComponent(skill.id) : "");
+    reviewLink.hidden = true;
+    byId("skill-detail").hidden = false;
+    if (path) (skill.error ? message : byId("skill-title")).focus();
+    status.textContent = "";
+    if (skill.error && !skill.error_line) {
+      source.textContent = "Source unavailable.";
+      return;
+    }
+    const file = await targetApi(skill.path);
+    if (version !== generation) return;
+    reviewLink.hidden = !file.proposals.length;
+    if (proposed) {
+      const proposal = await proposalApi(skill.id);
+      if (version !== generation) return;
+      renderSource(source, proposal.new_file_source, [], null, "This proposal is empty.");
+    } else {
+      renderSource(source, file.body, file.proposals, skill.error_line, "This file is empty.");
+    }
+  } catch (error) {
+    if (version === generation) status.textContent = "Could not load skills: " + error.message;
   }
 }
 
 function readRoute() {
   const [route, query] = (location.hash.slice(1) || "/").split("?");
+  const params = new URLSearchParams(query);
+  const proposal = params.get("proposal");
   if (route === "/") return { view: "overview", title: "Knowledge map" };
-  if (route === "/skills") return { view: "skills", title: "Project skills", path: new URLSearchParams(query).get("path") };
+  if (route === "/skills") return { view: "skills", title: "Project skills", path: params.get("path"), proposal };
   if (route.startsWith("/file/") && route.length > 6) {
     try {
       const path = decodeURIComponent(route.slice(6));
-      return { view: "file", title: path, path };
+      return { view: "file", title: path, path, proposal };
     } catch {
       // An invalid percent escape falls through to the unknown route.
     }
@@ -335,9 +513,9 @@ function readRoute() {
   return { view: "missing", title: "Page not found" };
 }
 
-function renderRoute() {
+function renderRoute(preferredId) {
   const version = ++generation;
-  const { view, title, path } = readRoute();
+  const { view, title, path, proposal } = readRoute();
   const overview = view === "overview";
   const file = view === "file";
   const skills = view === "skills";
@@ -352,12 +530,19 @@ function renderRoute() {
   const root = element("li");
   root.append(link("agent-retro-kit", "#/"));
   crumbs.replaceChildren(root);
+  byId("file-keys").hidden = !file;
+  byId("up-key").hidden = overview;
+  if (skills && path) {
+    const group = element("li");
+    group.append(link("Project skills", "#/skills"));
+    crumbs.append(group);
+  }
   if (file) {
     const group = element("li");
     group.append(link("Target files", "#/"));
     crumbs.append(group);
   }
-  const current = element("li", overview ? "Overview" : title);
+  const current = element("li", overview ? "Overview" : skills && path ? path : title);
   current.setAttribute("aria-current", "page");
   crumbs.append(current);
   document.title = title + " · agent-retro-kit";
@@ -366,20 +551,21 @@ function renderRoute() {
 
   if (overview) {
     loadMap(version);
-    loadSkills(version, true);
+    loadHealth(version);
     if (findingFile) byId("file-search").focus();
   } else if (file) {
     filePath = path;
     previewPath = path;
     selectedId = null;
-    review.disabled = false;
+    currentFile = null;
     detail.hidden = true;
-    byId("proposals").hidden = true;
-    byId("status").textContent = "Loading proposals…";
+    for (const id of ["file-source", "proposals", "detail-status"]) byId(id).replaceChildren();
+    for (const id of ["rebase", "back-overview", "jump"]) byId(id).hidden = true;
+    byId("status").textContent = "Loading file…";
     reviewResult.textContent = "";
-    loadProposals(version);
+    loadFile(version, preferredId || proposal);
   } else if (skills) {
-    loadSkills(version, false, path);
+    loadSkills(version, path, proposal);
   }
   findingFile = false;
 }
@@ -411,13 +597,40 @@ async function goToFile() {
   else findFile();
 }
 
+function reload() {
+  if (readRoute().view === "file" && review.disabled) return;
+  renderRoute(selectedId);
+}
+
+function fileShortcut(key) {
+  if (!currentFile || review.disabled) return false;
+  switch (key) {
+    case "j":
+    case "k": {
+      const queue = currentFile.proposals;
+      const index = queue.findIndex(p => p.id === selectedId);
+      const next = queue[index + (key === "j" ? 1 : -1)];
+      if (next) selectProposal(next.id, true);
+      break;
+    }
+    case "m": processProposal("merge"); break;
+    case "r": processProposal("reject"); break;
+    case "o": jumpLine()?.focus(); break;
+    case "c": copyCommands(); break;
+    default: return false;
+  }
+  return true;
+}
+
 let gUntil = 0;
 document.addEventListener("keydown", (event) => {
-  if (event.ctrlKey || event.altKey || event.metaKey || event.isComposing || event.repeat ||
-      event.target.closest("input, textarea, select, [contenteditable=true]") || !byId("shortcuts").checked) {
+  const target = event.target instanceof Element ? event.target : document.activeElement;
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || event.keyCode === 229 || event.repeat ||
+      target.isContentEditable || target.closest("input, textarea, select, [role=textbox]") || !byId("shortcuts").checked) {
     gUntil = 0;
     return;
   }
+  const route = readRoute();
   const chord = performance.now() < gUntil;
   gUntil = 0;
   if (event.key === "/") findFile();
@@ -425,7 +638,11 @@ document.addEventListener("keydown", (event) => {
   else if (chord && event.key === "o") location.hash = "#/";
   else if (chord && event.key === "s") location.hash = "#/skills";
   else if (chord && event.key === "f") goToFile();
-  else return;
+  else if (chord) return;
+  else if (event.key === "u") reload();
+  else if (event.key === "Backspace" && route.view !== "overview") {
+    location.hash = route.view === "skills" && route.path ? "#/skills" : "#/";
+  } else if (route.view !== "file" || !fileShortcut(event.key)) return;
   event.preventDefault();
 });
 
@@ -439,5 +656,8 @@ byId("file-search").addEventListener("input", () => {
 byId("find").addEventListener("click", findFile);
 byId("merge").addEventListener("click", () => processProposal("merge"));
 byId("reject").addEventListener("click", () => processProposal("reject"));
-window.addEventListener("hashchange", renderRoute);
+byId("jump").addEventListener("click", () => jumpLine()?.focus());
+byId("copy").addEventListener("click", copyCommands);
+for (const button of document.querySelectorAll(".reload")) button.addEventListener("click", reload);
+window.addEventListener("hashchange", () => renderRoute());
 renderRoute();

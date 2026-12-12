@@ -16,6 +16,8 @@ pub(super) struct Skill {
     description: Option<String>,
     body: String,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_line: Option<usize>,
 }
 
 pub(super) fn list(project: &Project) -> Vec<Skill> {
@@ -111,10 +113,19 @@ impl Skill {
                         self.name = Some(metadata.name);
                         self.description = Some(metadata.description);
                     }
-                    Err(error) => self.error = Some(error.to_string()),
+                    Err((error, line)) => {
+                        self.error_line = Some(line);
+                        self.error = Some(error.to_string());
+                    }
                 }
             }
             Err(error) => {
+                self.error_line = Some(match error {
+                    frontmatter::FrontmatterError::MissingClosing => {
+                        contents.lines().count().max(1)
+                    }
+                    _ => 1,
+                });
                 self.body = contents;
                 self.error = Some(error.to_string());
             }

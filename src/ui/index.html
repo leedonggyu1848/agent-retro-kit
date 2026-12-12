@@ -4,42 +4,81 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>ark project</title>
+<title>Overview · agent-retro-kit</title>
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
-<main>
-<h1>Pending proposals</h1>
-<p id="status" role="status">Loading…</p>
-<p id="review-result" role="status" tabindex="-1"></p>
-<fieldset id="review" aria-label="Proposal review">
-<table id="proposals" hidden>
-<thead><tr><th>ID</th><th>Title</th><th>File</th><th>Submitted (UTC)</th></tr></thead>
-<tbody></tbody>
-</table>
-<section id="proposal-detail" aria-labelledby="proposal-title" hidden>
-<h2 id="proposal-title" tabindex="-1"></h2>
-<dl>
-<dt>Target</dt><dd><code id="proposal-path"></code></dd>
-<dt>Status</dt><dd id="proposal-state"></dd>
-<dt>Submitted (UTC)</dt><dd id="proposal-submitted"></dd>
-</dl>
-<h3>Reason</h3>
-<p id="proposal-reason"></p>
-<h3>Diff from the proposal’s base</h3>
-<pre id="proposal-diff"></pre>
-<div id="proposal-actions">
-<button id="merge" type="button">Merge</button>
-<button id="reject" type="button">Reject</button>
-</div>
-</section>
-</fieldset>
-<section class="skills" aria-labelledby="skills-heading">
-<h2 id="skills-heading">Project skills</h2>
-<p id="skills-status" role="status">Loading…</p>
-<ul id="skills" hidden></ul>
-</section>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="shell topbar">
+    <a class="brand" href="#/"><span class="brand-mark" aria-hidden="true">a</span>agent-retro-kit</a>
+    <nav aria-label="Project"><a id="overview-link" href="#/">Overview</a><a id="skills-link" href="#/skills">Skills</a></nav>
+    <button id="find" type="button">Find file <kbd>/</kbd></button>
+  </div>
+</header>
+<main class="shell" id="main" tabindex="-1">
+  <nav aria-label="Breadcrumb"><ol id="breadcrumbs"></ol></nav>
+  <h1 id="page-title" tabindex="-1">Knowledge map</h1>
+
+  <div id="overview">
+    <dl class="metrics">
+      <div><dt>Pending proposals</dt><dd id="pending-count">…</dd><dd class="note" id="pending-files"></dd></div>
+      <div><dt>Decisions in 30 days</dt><dd id="decisions-count">…</dd><dd class="note" id="decision-split"></dd></div>
+      <div><dt>Most proposed instruction</dt><dd class="file-value" id="top-file">…</dd><dd class="note" id="top-count"></dd></div>
+      <div><dt>Skill errors</dt><dd id="error-count">…</dd><dd class="note" id="skill-count"></dd></div>
+    </dl>
+    <section class="card" aria-labelledby="activity-heading">
+      <div class="section-head"><div><h2 id="activity-heading">File activity</h2>
+        <p>All pending proposals, plus merges and rejects from the last 30 days.</p></div>
+        <label class="finder">Find a file<input id="file-search" type="search" placeholder="Filter by path" autocomplete="off"></label>
+      </div>
+      <div id="map-status" role="status">Loading file activity…</div>
+      <div id="skeleton" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div id="activity" hidden>
+        <div class="plot"><ul class="legend"><li class="merged">Merged</li><li class="rejected">Rejected</li><li class="pending">Pending</li></ul>
+          <ul id="bars" aria-label="Proposal activity by file"></ul>
+        </div>
+        <aside aria-label="File preview" id="preview"></aside>
+      </div>
+    </section>
+    <section class="card" aria-labelledby="table-heading">
+      <div class="section-head"><div><h2 id="table-heading">Target files</h2><p>Merge, reject and reject rate cover the last 30 days.</p></div></div>
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="table-heading">
+        <table id="targets"><thead><tr><th scope="col">File</th><th scope="col">Kind</th><th scope="col">Pending</th><th scope="col">Merge</th><th scope="col">Reject</th><th scope="col">Reject rate</th><th scope="col">Latest proposal (UTC)</th></tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+    <section class="card" aria-labelledby="health-heading">
+      <div class="section-head"><h2 id="health-heading">Skill status</h2><a href="#/skills">View skills</a></div>
+      <p id="health-status" role="status"></p><ul id="health"></ul>
+    </section>
+  </div>
+
+  <section class="card" id="file-view" hidden aria-label="File review">
+    <h2>Pending proposals</h2>
+    <p id="status" role="status">Loading…</p>
+    <p id="review-result" role="status" tabindex="-1"></p>
+    <fieldset id="review" aria-label="Proposal review">
+      <div class="table-scroll"><table id="proposals" hidden>
+        <thead><tr><th>ID</th><th>Title</th><th>File</th><th>Submitted (UTC)</th></tr></thead><tbody></tbody>
+      </table></div>
+      <section id="proposal-detail" aria-labelledby="proposal-title" hidden>
+        <h3 id="proposal-title" tabindex="-1"></h3>
+        <dl><dt>Target</dt><dd><code id="proposal-path"></code></dd>
+          <dt>Status</dt><dd id="proposal-state"></dd><dt>Submitted (UTC)</dt><dd id="proposal-submitted"></dd></dl>
+        <h4>Reason</h4><p id="proposal-reason"></p>
+        <h4>Diff from the proposal’s base</h4><pre id="proposal-diff"></pre>
+        <div id="proposal-actions"><button id="merge" type="button">Merge</button> <button id="reject" type="button">Reject</button></div>
+      </section>
+    </fieldset>
+  </section>
+  <section id="skills-view" class="skills card" aria-label="Project skills" hidden>
+    <p id="skills-status" role="status"></p><ul id="skills"></ul>
+  </section>
 </main>
+<footer class="shell">
+  <label><input type="checkbox" id="shortcuts" checked> Keyboard shortcuts</label>
+  <span><kbd>/</kbd> Find file</span><span><kbd>g o</kbd> Overview</span><span><kbd>g f</kbd> File</span><span><kbd>g s</kbd> Skills</span>
+</footer>
 </body>
 </html>

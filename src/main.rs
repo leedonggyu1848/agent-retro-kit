@@ -278,16 +278,12 @@ fn run(command: Command) -> Result<ExitCode> {
         }
         Command::Reject { selection } => return process(&project, Action::Reject, selection),
         Command::History { target } => {
-            print_history(
-                &Store::history(&project, target.as_deref())?,
-                target.as_deref(),
-            );
+            let history = Store::history(Store::existing(&project)?.as_ref(), target.as_deref())?;
+            print_history(&history, target.as_deref());
         }
         Command::Stats { target } => {
-            print_stats(
-                &Store::stats(&project, target.as_deref())?,
-                target.as_deref(),
-            );
+            let stats = Store::stats(Store::existing(&project)?.as_ref(), target.as_deref())?;
+            print_stats(&stats, target.as_deref());
         }
         Command::Ui { port } => ui::serve(project, port)?,
         Command::Draft { task, path } => proposal_store(&task)?.draft(&project, task, &path)?,

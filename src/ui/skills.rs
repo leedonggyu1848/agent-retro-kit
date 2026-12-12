@@ -19,26 +19,58 @@ pub(super) struct Skill {
 }
 
 pub(super) fn list(project: &Project) -> Vec<Skill> {
-    let mut skills = Vec::new();
-    for config in [".agents", ".claude"] {
-        if let Err(error) = scan_root(&project.root, config, &mut skills) {
-            skills.push(Skill {
-                path: format!("{config}/skills"),
-                error: Some(format!("{error:#}")),
-                ..Skill::default()
-            });
+    discover(project, |dir| {
+        Ok(dir.read(SKILL_FILE)?.map(|file| file.contents))
+    })
+    .into_iter()
+    .map(|(path, file)| {
+        let mut skill = Skill {
+            path,
+            ..Skill::default()
+        };
+        match file {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(contents) => skill.parse(contents),
+                Err(_) => skill.error = Some("SKILL.md is not UTF-8".to_owned()),
+            },
+            Err(error) => skill.error = Some(format!("{error:#}")),
         }
-    }
-    for skill in &skills {
         if let Some(error) = &skill.error {
             diagnostics::warning(format_args!("read skill {} in UI: {error}", skill.path));
         }
+        skill
+    })
+    .collect()
+}
+
+pub(super) fn paths(project: &Project) -> impl Iterator<Item = String> {
+    discover(project, |dir| {
+        Ok((dir.entry_type(SKILL_FILE)? == FileType::RegularFile).then_some(()))
+    })
+    .into_iter()
+    .filter_map(|(path, file)| file.ok().map(|()| path))
+}
+
+fn discover<T>(
+    project: &Project,
+    inspect: impl Fn(&Directory) -> Result<Option<T>>,
+) -> Vec<(String, Result<T>)> {
+    let mut skills = Vec::new();
+    for config in [".agents", ".claude"] {
+        if let Err(error) = scan_root(&project.root, config, &inspect, &mut skills) {
+            skills.push((format!("{config}/skills"), Err(error)));
+        }
     }
-    skills.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    skills.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     skills
 }
 
-fn scan_root(root: &Directory, config: &str, skills: &mut Vec<Skill>) -> Result<()> {
+fn scan_root<T>(
+    root: &Directory,
+    config: &str,
+    inspect: &impl Fn(&Directory) -> Result<Option<T>>,
+    skills: &mut Vec<(String, Result<T>)>,
+) -> Result<()> {
     let Some(config_dir) = root.child(config, false)? else {
         return Ok(());
     };
@@ -49,32 +81,22 @@ fn scan_root(root: &Directory, config: &str, skills: &mut Vec<Skill>) -> Result<
         if name == "." || name == ".." {
             continue;
         }
-        let mut skill = Skill {
-            path: format!("{config}/skills/{name}/{SKILL_FILE}"),
-            ..Skill::default()
-        };
-        let file = skills_dir.child(&name, false).and_then(|directory| {
-            directory.map_or(Ok(None), |directory| directory.read(SKILL_FILE))
-        });
-        match file {
-            Ok(Some(file)) => match String::from_utf8(file.contents) {
-                Ok(contents) => skill.parse(contents),
-                Err(_) => skill.error = Some("SKILL.md is not UTF-8".to_owned()),
-            },
-            Ok(None) => continue,
-            Err(error) => {
-                if skills_dir.entry_type(&name).is_ok_and(|kind| {
+        let file = skills_dir
+            .child(&name, false)
+            .and_then(|directory| directory.map_or(Ok(None), |directory| inspect(&directory)));
+        if let Some(file) = file.transpose() {
+            if file.is_err()
+                && skills_dir.entry_type(&name).is_ok_and(|kind| {
                     !matches!(
                         kind,
                         FileType::Directory | FileType::Symlink | FileType::Unknown
                     )
-                }) {
-                    continue;
-                }
-                skill.error = Some(format!("{error:#}"));
+                })
+            {
+                continue;
             }
+            skills.push((format!("{config}/skills/{name}/{SKILL_FILE}"), file));
         }
-        skills.push(skill);
     }
     Ok(())
 }

@@ -197,7 +197,15 @@ impl Project {
     /// Opens the directory that holds `path`, or returns `None` when one of its directories
     /// does not exist. Symlinked directories are refused, as in [`Project::target`].
     pub fn locate(&self, path: &Path) -> Result<Option<(Directory, &'static str)>> {
-        let (parents, name) = Self::target_parts(path, false)?;
+        self.locate_target(path, false)
+    }
+
+    pub fn locate_target(
+        &self,
+        path: &Path,
+        allow_legacy: bool,
+    ) -> Result<Option<(Directory, &'static str)>> {
+        let (parents, name) = Self::target_parts(path, allow_legacy)?;
         let mut directory = self.root.try_clone()?;
         for parent in parents {
             match directory.child(parent, false)? {

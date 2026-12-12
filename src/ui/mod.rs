@@ -8,6 +8,7 @@
 
 mod proposals;
 mod skills;
+mod targets;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
@@ -108,7 +109,11 @@ impl Guard {
             return proposals::process(project, request, action);
         }
         if is_api {
+            if let Some(target) = path.strip_prefix("/api/targets/") {
+                return targets::detail(project, target);
+            }
             return match path {
+                "/api/targets" => targets::list(project),
                 "/api/skills" => json_reply(200, json!({ "skills": skills::list(project) })),
                 "/api/proposals" => match Store::list(project, None) {
                     Ok(proposals) => json_reply(200, json!({ "proposals": proposals })),

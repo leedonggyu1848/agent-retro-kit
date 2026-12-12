@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use similar::TextDiff;
+use similar::{DiffTag, TextDiff};
 use uuid::Uuid;
 
 use crate::diagnostics;
@@ -145,6 +145,44 @@ pub struct ProposalDetail {
     pub new_file: bool,
 }
 
+pub struct TargetDetail {
+    pub body: String,
+    pub proposals: Vec<TargetProposal>,
+}
+
+#[derive(Serialize)]
+pub struct TargetProposal {
+    #[serde(flatten)]
+    proposal: PendingProposal,
+    stale: bool,
+    ranges: Vec<OriginalRange>,
+}
+
+/// Unified diff old-side coordinates without context. An insertion has length zero
+/// and starts after the given line (zero at the beginning of the file).
+#[derive(Serialize)]
+struct OriginalRange {
+    start: usize,
+    length: usize,
+}
+
+impl OriginalRange {
+    fn between(base: &str, contents: &str) -> Vec<Self> {
+        TextDiff::from_lines(base, contents)
+            .ops()
+            .iter()
+            .filter(|op| op.tag() != DiffTag::Equal)
+            .map(|op| {
+                let range = op.old_range();
+                Self {
+                    start: range.start + usize::from(!range.is_empty()),
+                    length: range.len(),
+                }
+            })
+            .collect()
+    }
+}
+
 /// What `ark edit` read from a pending proposal before opening an editor.
 pub struct EditSnapshot {
     pub contents: String,
@@ -169,11 +207,15 @@ pub struct ProcessedProposal {
 }
 
 /// Submitted proposal counts for one target file.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct TargetStats {
     pub pending: usize,
     pub merged: usize,
     pub rejected: usize,
+    pub latest_submitted_at: Option<u64>,
+    pub pending_titles: Vec<String>,
+    #[serde(skip)]
+    pub has_existing_file_proposal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -389,27 +431,31 @@ impl Store {
     /// Returns submitted proposals that still wait for review, optionally only those for
     /// `target`, ordered by ID.
     pub fn list(project: &Project, target: Option<&Path>) -> Result<Vec<PendingProposal>> {
-        Self::submitted(project, target, |id, proposal| match proposal.state {
-            State::Submitted {
-                status: Status::Pending | Status::Applying,
-                submitted_at,
-                change,
-                ..
-            } => Some(PendingProposal {
-                id,
-                title: change.title,
-                path: proposal.path,
-                submitted_at,
-                new_file: proposal.new_file,
-            }),
-            _ => None,
-        })
+        Self::submitted(
+            Self::existing(project)?.as_ref(),
+            target,
+            |id, proposal| match proposal.state {
+                State::Submitted {
+                    status: Status::Pending | Status::Applying,
+                    submitted_at,
+                    change,
+                    ..
+                } => Some(PendingProposal {
+                    id,
+                    title: change.title,
+                    path: proposal.path,
+                    submitted_at,
+                    new_file: proposal.new_file,
+                }),
+                _ => None,
+            },
+        )
     }
 
     /// Returns merged and rejected proposals in the order they were processed. Proposals
     /// without a recorded time come first, because they predate the field. Ties keep ID order.
-    pub fn history(project: &Project, target: Option<&Path>) -> Result<Vec<ProcessedProposal>> {
-        let mut processed = Self::submitted(project, target, |id, proposal| {
+    pub fn history(store: Option<&Self>, target: Option<&Path>) -> Result<Vec<ProcessedProposal>> {
+        let mut processed = Self::submitted(store, target, |id, proposal| {
             let State::Submitted {
                 status,
                 processed_at,
@@ -438,42 +484,57 @@ impl Store {
 
     /// Counts submitted proposals by status for each target file, ordered by path.
     pub fn stats(
-        project: &Project,
+        store: Option<&Self>,
         target: Option<&Path>,
     ) -> Result<BTreeMap<PathBuf, TargetStats>> {
         let mut stats = BTreeMap::<PathBuf, TargetStats>::new();
-        let statuses = Self::submitted(project, target, |_, proposal| match proposal.state {
-            State::Submitted { status, .. } => Some((proposal.path, status)),
-            State::Draft => None,
-        })?;
-        for (path, status) in statuses {
-            let counts = stats.entry(path).or_default();
-            match status {
-                Status::Pending | Status::Applying => counts.pending += 1,
-                Status::Merged => counts.merged += 1,
-                Status::Rejected => counts.rejected += 1,
+        Self::visit_submitted(store, target, |_, proposal| {
+            if let State::Submitted {
+                status,
+                submitted_at,
+                change,
+                ..
+            } = proposal.state
+            {
+                let counts = stats.entry(proposal.path).or_default();
+                counts.latest_submitted_at = counts.latest_submitted_at.max(submitted_at);
+                counts.has_existing_file_proposal |= !proposal.new_file;
+                match status {
+                    Status::Pending | Status::Applying => {
+                        counts.pending += 1;
+                        counts.pending_titles.push(change.title);
+                    }
+                    Status::Merged => counts.merged += 1,
+                    Status::Rejected => counts.rejected += 1,
+                }
             }
-        }
+        })?;
         Ok(stats)
     }
 
-    /// Reads every submitted proposal, optionally only those for `target`, in ID order and
-    /// keeps what `select` returns for each. `select` runs as each record is read, so the
-    /// proposal contents it does not keep are not held until the traversal ends.
-    /// The lock is released before returning, and no record is rewritten.
     fn submitted<T>(
-        project: &Project,
+        store: Option<&Self>,
         target: Option<&Path>,
         mut select: impl FnMut(Uuid, Proposal) -> Option<T>,
     ) -> Result<Vec<T>> {
-        target.map(check_target_filter).transpose()?;
-        let Some(store) = Self::existing(project)? else {
-            return Ok(Vec::new());
-        };
-        let Some(proposals) = store.directory.child(PROPOSAL_DIRECTORY, false)? else {
-            return Ok(Vec::new());
-        };
         let mut selected = Vec::new();
+        Self::visit_submitted(store, target, |id, proposal| {
+            selected.extend(select(id, proposal))
+        })?;
+        Ok(selected)
+    }
+
+    /// Visits matching records under the caller's lock, in ID order, skipping drafts.
+    fn visit_submitted(
+        store: Option<&Self>,
+        target: Option<&Path>,
+        mut visit: impl FnMut(Uuid, Proposal),
+    ) -> Result<()> {
+        target.map(check_target_filter).transpose()?;
+        let Some(store) = store else { return Ok(()) };
+        let Some(proposals) = store.directory.child(PROPOSAL_DIRECTORY, false)? else {
+            return Ok(());
+        };
         for id in proposal_ids(&proposals)? {
             let Some(directory) = proposals.child(id.to_string(), false)? else {
                 continue;
@@ -487,9 +548,76 @@ impl Store {
             {
                 continue;
             }
-            selected.extend(select(id, proposal));
+            visit(id, proposal);
         }
-        Ok(selected)
+        Ok(())
+    }
+
+    pub fn target_detail(project: &Project, path: &Path) -> Result<Option<TargetDetail>> {
+        let store = Self::existing(project)?;
+        let location = project.locate_target(path, true)?;
+        let current = match &location {
+            Some((directory, name)) => directory.read(name)?.map(|file| file.contents),
+            None => None,
+        };
+        let mut new_files_only = None;
+        let pending = Self::submitted(store.as_ref(), Some(path), |id, proposal| {
+            new_files_only = Some(new_files_only.unwrap_or(true) && proposal.new_file);
+            let State::Submitted {
+                status: status @ (Status::Pending | Status::Applying),
+                submitted_at,
+                ref change,
+                ..
+            } = proposal.state
+            else {
+                return None;
+            };
+            // Creation collisions and interrupted replacements have their own merge errors.
+            let stale = match (&location, &current) {
+                (Some((directory, name)), Some(bytes))
+                    if !proposal.new_file && directory.ensure_no_recovery(id).is_ok() =>
+                {
+                    proposal
+                        .existing_merge_applied(
+                            id,
+                            status,
+                            change,
+                            &directory.path().join(name),
+                            bytes,
+                        )
+                        .is_err_and(|error| error.is::<StaleProposal>())
+                }
+                _ => false,
+            };
+            let summary = PendingProposal {
+                id,
+                path: proposal.path,
+                title: change.title.clone(),
+                submitted_at,
+                new_file: proposal.new_file,
+            };
+            Some((summary, stale, proposal.base, change.contents.clone()))
+        })?;
+        drop(store);
+        let body = match current {
+            Some(bytes) => String::from_utf8(bytes)
+                .with_context(|| format!("{} is not UTF-8", path.display()))?,
+            None if new_files_only == Some(true) => String::new(),
+            None => return Ok(None),
+        };
+        let mut proposals: Vec<_> = pending
+            .into_iter()
+            .map(|(proposal, stale, base, contents)| {
+                let ranges = OriginalRange::between(&base, &contents);
+                TargetProposal {
+                    proposal,
+                    stale,
+                    ranges,
+                }
+            })
+            .collect();
+        proposals.sort_by_key(|entry| entry.proposal.submitted_at);
+        Ok(Some(TargetDetail { body, proposals }))
     }
 
     pub fn show(&self, id: Uuid) -> Result<ProposalDetail> {
@@ -633,23 +761,18 @@ impl Store {
             project.target(&record.proposal.path)?
         };
         directory.ensure_no_recovery(id)?;
+        let path = directory.path().join(name);
         let current = directory.read(name)?.with_context(|| {
             ProposalError::Conflict(format!(
                 "{} was deleted. Proposal {id} is still pending.",
-                directory.path().join(name).display()
+                path.display()
             ))
         })?;
-        if status == Status::Applying && current.contents == change.contents.as_bytes() {
+        if record
+            .proposal
+            .existing_merge_applied(id, status, change, &path, &current.contents)?
+        {
             return record.finish_merge();
-        }
-        Project::validate_target(&record.proposal.path)?;
-        let path = directory.path().join(name);
-        if current.contents != record.proposal.base.as_bytes() {
-            return Err(StaleProposal(format!(
-                "{} changed since the proposal was drafted. Proposal {id} is still pending.",
-                path.display(),
-            ))
-            .into());
         }
 
         record.set_status(Status::Applying)?;
@@ -773,6 +896,29 @@ impl Store {
 }
 
 impl Proposal {
+    /// Checks the whole file before replacement, including interrupted merges that already wrote it.
+    fn existing_merge_applied(
+        &self,
+        id: Uuid,
+        status: Status,
+        change: &Change,
+        path: &Path,
+        current: &[u8],
+    ) -> Result<bool> {
+        if status == Status::Applying && current == change.contents.as_bytes() {
+            return Ok(true);
+        }
+        Project::validate_target(&self.path)?;
+        if current != self.base.as_bytes() {
+            return Err(StaleProposal(format!(
+                "{} changed since the proposal was drafted. Proposal {id} is still pending.",
+                path.display(),
+            ))
+            .into());
+        }
+        Ok(false)
+    }
+
     /// Checks the contents proposed for a new skill. Edits of existing files are not checked.
     fn check_new_file(&self, contents: &str) -> Result<()> {
         if self.new_file {
@@ -947,7 +1093,7 @@ pub fn normalize_target(path: &Path) -> PathBuf {
         .collect()
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())

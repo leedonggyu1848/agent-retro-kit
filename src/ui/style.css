@@ -178,16 +178,80 @@ tbody tr:last-child > * { border-bottom: 0; }
 .error { color: var(--rejected); }
 .healthy { color: var(--merged); }
 #review { border: 0; margin: 0; min-width: 0; padding: 0; }
-#proposal-detail { margin-top: 1.3rem; }
-#proposal-detail dt { font-size: .8rem; color: var(--muted); margin-top: .5rem; }
-#proposal-detail h4 { margin-top: 1rem; }
-#proposal-reason, #review-result { white-space: pre-wrap; }
-#review-result:not(:empty), #map-status:not(:empty) { margin-bottom: .75rem; }
-pre { padding: .9rem; border-radius: .4rem; background: var(--tint); }
-.skills li + li { border-top: 1px solid var(--line); }
-.skills summary { padding: .65rem .2rem; cursor: pointer; }
-.skills summary code { margin-left: .6rem; font-size: .85rem; }
-.skills pre { white-space: pre-wrap; }
+#file-view, #skills-view {
+  --warn-ink: #793e19;
+  --warn-bg: #fff0d9;
+}
+@media (prefers-color-scheme: dark) {
+  #file-view, #skills-view { --warn-ink: #ffcb97; --warn-bg: #443225; }
+}
+.review-tools { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.review-tools p, #detail-status, .empty { color: var(--muted); font-size: .88rem; }
+.reload, #jump, #copy { font-size: .85rem; }
+.review-grid, .skills-grid { display: grid; align-items: start; gap: .85rem; }
+.review-grid { grid-template-columns: minmax(0, 1.2fr) minmax(0, .82fr) minmax(0, 1.16fr); }
+.skills-grid { grid-template-columns: minmax(13rem, 1fr) minmax(0, 2fr); margin-top: 1rem; }
+.pane { min-width: 0; margin: .9rem 0 0; padding: clamp(.85rem, 1.4vw, 1.25rem); }
+.pane h2 { margin-bottom: .8rem; }
+.choices { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.choices button, .choices a {
+  display: grid; width: 100%; gap: .35rem; padding: .75rem;
+  text-align: left; border: 1px solid var(--control); border-radius: .5rem;
+  color: var(--ink); background: var(--paper); text-decoration: none;
+  font-size: .9rem; overflow-wrap: anywhere;
+}
+.choices [aria-current] { border-color: var(--accent); box-shadow: inset 3px 0 var(--accent); background: var(--tint); }
+.choices a:hover, .choices button:hover { background: var(--tint); }
+.choices .note, .stale-text, .choices code { font-size: .78rem; font-weight: 500; }
+.choices code { color: var(--muted); }
+.stale-text { color: var(--warn-ink); }
+.source, #proposal-diff, #commands {
+  border: 1px solid var(--line); border-radius: .4rem; background: var(--page);
+  font-size: .82rem;
+}
+.source { padding-block: .35rem; overflow: auto; max-height: 65vh; }
+.source .empty { padding: .55rem; }
+.source-line {
+  display: grid; align-items: baseline; grid-template-columns: 2.3rem minmax(0, 1fr);
+  column-gap: .5rem; padding: .1rem .5rem .1rem 0; min-height: 1.55rem;
+}
+.source-line:focus { outline: 3px solid var(--focus); outline-offset: -3px; }
+.source-line code, #proposal-diff { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.line-no { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.line-note { grid-column: 2; font-size: .74rem; font-weight: 650; }
+.marked { background: var(--tint); border-inline-start: 3px solid var(--accent); }
+.flagged, .warning { background: var(--warn-bg); color: var(--warn-ink); }
+.flagged { border-inline-start: 3px solid currentColor; }
+.warning { padding: .65rem .8rem; border-radius: .4rem; font-size: .88rem; }
+#jump, #skill-review, #rebase button { display: inline-block; margin-top: .8rem; }
+#proposal-title { line-height: 1.35; font-size: 1.15rem; margin-bottom: .25rem; }
+#proposal-detail dl { margin-top: .75rem; padding-block: .6rem; border-block: 1px solid var(--line); font-size: .82rem; }
+#proposal-detail dt { color: var(--muted); font-size: .78rem; }
+#proposal-detail dd + dt { margin-top: .4rem; }
+#proposal-detail h4, #skill-source-title { margin: .9rem 0 .3rem; }
+#proposal-reason, #review-result { white-space: pre-wrap; font-size: .9rem; }
+#review-result:not(:empty) { margin-top: .75rem; padding: .75rem; border-inline-start: 3px solid var(--accent); background: var(--tint); }
+#map-status:not(:empty) { margin-bottom: .75rem; }
+#proposal-diff, #commands { padding: .7rem; max-height: 40vh; margin: .3rem 0 .75rem; }
+.diff-add { color: var(--accent); }
+.diff-remove { color: var(--warn-ink); }
+#commands { white-space: pre-wrap; overflow-wrap: anywhere; }
+#proposal-actions { margin-top: .85rem; display: flex; flex-wrap: wrap; gap: .5rem; }
+#merge { background: var(--accent); color: var(--paper); border-color: var(--accent); }
+#merge:hover { text-decoration: underline; }
+#merge kbd { color: inherit; border-color: currentColor; }
+#skill-detail { margin-top: 0; }
+#skill-path { font-size: .85rem; }
+#skill-message { margin-block: .65rem; }
+#skill-review { padding-block: .2rem; }
+@media (max-width: 64rem) {
+  .review-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .review-grid > :last-child { grid-column: 1 / -1; }
+}
+@media (max-width: 42rem) {
+  .review-grid, .skills-grid { grid-template-columns: minmax(0, 1fr); }
+  .source { max-height: 24rem; }
+}
 footer { flex-wrap: wrap; gap: .5rem 1.25rem; font-size: .78rem; padding-block: 1rem 2rem; }
 footer label { cursor: pointer; }
 @media (max-width: 52rem) {
@@ -201,6 +265,5 @@ footer label { cursor: pointer; }
   .topbar nav a { padding-block: .55rem; }
   .metrics > div { padding: .65rem .75rem; }
   .finder, .finder input { width: 100%; }
-  .skills summary code { display: block; margin: .25rem 0 0 1rem; }
 }
 #bars { max-height: 26rem; overflow-y: auto; padding: .3rem; }

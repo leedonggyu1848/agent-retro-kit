@@ -90,11 +90,12 @@ pub fn split(contents: &str) -> Result<Split<'_>, FrontmatterError> {
 }
 
 /// Parses `name` and `description` from a frontmatter header separated by [`split`].
-pub fn parse_metadata(header: &str) -> Result<Metadata, FrontmatterError> {
+pub fn parse_metadata(header: &str) -> Result<Metadata, (FrontmatterError, usize)> {
     let mut name = None;
     let mut description = None;
     let mut ignored_indent = None;
     for (index, line) in header.lines().enumerate() {
+        let number = index + 2;
         let indentation = line.len() - line.trim_start().len();
         let line = line.trim();
         if line.is_empty()
@@ -106,7 +107,7 @@ pub fn parse_metadata(header: &str) -> Result<Metadata, FrontmatterError> {
         let (key, value) = line
             .split_once(':')
             .filter(|(key, _)| !key.trim_end().is_empty())
-            .ok_or(FrontmatterError::InvalidLine { line: index + 2 })?;
+            .ok_or((FrontmatterError::InvalidLine { line: number }, number))?;
         let key = key.trim_end();
         let (field_kind, field) = match key {
             "name" => (Field::Name, &mut name),
@@ -118,20 +119,25 @@ pub fn parse_metadata(header: &str) -> Result<Metadata, FrontmatterError> {
         };
         ignored_indent = None;
         if field.is_some() {
-            return Err(FrontmatterError::DuplicateField(field_kind));
+            return Err((FrontmatterError::DuplicateField(field_kind), number));
         }
-        *field = Some(scalar(value).ok_or(FrontmatterError::InvalidValue(field_kind))?);
+        *field = Some(scalar(value).ok_or((FrontmatterError::InvalidValue(field_kind), number))?);
     }
+    let closing = header.lines().count() + 2;
     Ok(Metadata {
-        name: name.ok_or(FrontmatterError::MissingField(Field::Name))?,
-        description: description.ok_or(FrontmatterError::MissingField(Field::Description))?,
+        name: name.ok_or((FrontmatterError::MissingField(Field::Name), closing))?,
+        description: description
+            .ok_or((FrontmatterError::MissingField(Field::Description), closing))?,
     })
 }
 
 /// Splits a skill document and parses its required frontmatter metadata.
 pub fn parse(contents: &str) -> Result<(Metadata, &str), FrontmatterError> {
     let parts = split(contents)?;
-    Ok((parse_metadata(parts.header)?, parts.body))
+    Ok((
+        parse_metadata(parts.header).map_err(|(error, _)| error)?,
+        parts.body,
+    ))
 }
 
 fn scalar(value: &str) -> Option<String> {

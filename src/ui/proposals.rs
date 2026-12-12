@@ -21,20 +21,11 @@ pub(super) fn detail(project: &Project, input: &str) -> Reply {
             .resolve(input)
             .and_then(|id| store.show(id).map(|detail| (id, detail)));
         match result {
-            Ok((id, detail)) => json_reply(
-                200,
-                json!({
-                    "id": id,
-                    "title": detail.title,
-                    "status": detail.status,
-                    "path": detail.path,
-                    "reason": detail.reason,
-                    "diff": detail.diff,
-                    "edited": detail.edited,
-                    "submitted_at": detail.submitted_at,
-                    "new_file": detail.new_file
-                }),
-            ),
+            Ok((id, detail)) => {
+                let mut value = json!(detail);
+                value["id"] = json!(id);
+                json_reply(200, value)
+            }
             Err(error) => proposal_error(&error),
         }
     })

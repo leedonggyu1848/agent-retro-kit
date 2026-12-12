@@ -54,31 +54,64 @@
     </section>
   </div>
 
-  <section class="card" id="file-view" hidden aria-label="File review">
-    <h2>Pending proposals</h2>
-    <p id="status" role="status">Loading…</p>
+  <section id="file-view" hidden aria-label="File review">
+    <div class="review-tools"><p id="status" role="status"></p>
+      <button type="button" class="reload">Reload <kbd>u</kbd></button></div>
     <p id="review-result" role="status" tabindex="-1"></p>
-    <fieldset id="review" aria-label="Proposal review">
-      <div class="table-scroll"><table id="proposals" hidden>
-        <thead><tr><th>ID</th><th>Title</th><th>File</th><th>Submitted (UTC)</th></tr></thead><tbody></tbody>
-      </table></div>
-      <section id="proposal-detail" aria-labelledby="proposal-title" hidden>
-        <h3 id="proposal-title" tabindex="-1"></h3>
-        <dl><dt>Target</dt><dd><code id="proposal-path"></code></dd>
-          <dt>Status</dt><dd id="proposal-state"></dd><dt>Submitted (UTC)</dt><dd id="proposal-submitted"></dd></dl>
-        <h4>Reason</h4><p id="proposal-reason"></p>
-        <h4>Diff from the proposal’s base</h4><pre id="proposal-diff"></pre>
-        <div id="proposal-actions"><button id="merge" type="button">Merge</button> <button id="reject" type="button">Reject</button></div>
+    <fieldset id="review" class="review-grid" aria-label="Proposal review">
+      <section class="card pane" aria-labelledby="source-title">
+        <h2 id="source-title">Current file</h2>
+        <div id="file-source" class="source" tabindex="0" role="region" aria-label="Numbered file source"></div>
+        <button id="jump" type="button" hidden>Go to changed line <kbd>o</kbd></button>
+      </section>
+      <section class="card pane" aria-labelledby="queue-title">
+        <h2 id="queue-title">Pending proposals</h2>
+        <ol id="proposals" class="choices"></ol>
+        <a id="back-overview" href="#/" hidden>Return to overview</a>
+      </section>
+      <section class="card pane" aria-label="Proposal details">
+        <h2>Proposal details</h2>
+        <p id="detail-status" role="status"></p>
+        <div id="proposal-detail" hidden>
+          <h3 id="proposal-title"></h3>
+          <p id="proposal-state" class="kind"></p>
+          <dl><dt>Proposal ID</dt><dd><code id="proposal-id"></code></dd>
+            <dt>Submitted (UTC)</dt><dd id="proposal-submitted"></dd></dl>
+          <h4>Reason</h4><p id="proposal-reason"></p>
+          <h4>Diff from proposal base</h4><pre id="proposal-diff" tabindex="0"></pre>
+          <p id="overlap" class="warning" hidden></p>
+          <div id="proposal-actions"><button id="merge" type="button">Merge <kbd>m</kbd></button>
+            <button id="reject" type="button">Reject <kbd>r</kbd></button></div>
+        </div>
       </section>
     </fieldset>
+    <section id="rebase" class="card" hidden aria-labelledby="rebase-title">
+      <h2 id="rebase-title">Rebase stale proposals</h2>
+      <pre id="commands"></pre>
+      <button id="copy" type="button">Copy commands <kbd>c</kbd></button>
+      <span id="copy-status" role="status"></span>
+    </section>
   </section>
-  <section id="skills-view" class="skills card" aria-label="Project skills" hidden>
-    <p id="skills-status" role="status"></p><ul id="skills"></ul>
+  <section id="skills-view" aria-label="Project skills" hidden>
+    <div class="review-tools"><p id="skills-status" role="status"></p>
+      <button type="button" class="reload">Reload <kbd>u</kbd></button></div>
+    <div class="skills-grid">
+      <ul id="skills" class="choices" aria-label="Skills"></ul>
+      <section id="skill-detail" class="card pane" hidden aria-labelledby="skill-title">
+        <h2 id="skill-title" tabindex="-1"></h2><code id="skill-path"></code>
+        <p id="skill-message" tabindex="-1"></p>
+        <h3 id="skill-source-title">Markdown source</h3>
+        <div id="skill-source" class="source" role="region" aria-labelledby="skill-source-title" tabindex="0"></div>
+        <a id="skill-review">Review proposals</a>
+      </section>
+    </div>
   </section>
 </main>
 <footer class="shell">
   <label><input type="checkbox" id="shortcuts" checked> Keyboard shortcuts</label>
   <span><kbd>/</kbd> Find file</span><span><kbd>g o</kbd> Overview</span><span><kbd>g f</kbd> File</span><span><kbd>g s</kbd> Skills</span>
+  <span id="file-keys" hidden><kbd>j</kbd> Next proposal · <kbd>k</kbd> Previous proposal</span>
+  <span id="up-key" hidden><kbd>Backspace</kbd> Up</span>
 </footer>
 </body>
 </html>

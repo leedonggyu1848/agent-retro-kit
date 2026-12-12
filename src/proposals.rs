@@ -134,12 +134,15 @@ pub struct PendingProposal {
 }
 
 /// The reviewable contents of one submitted proposal.
+#[derive(Serialize)]
 pub struct ProposalDetail {
     pub title: String,
     pub status: String,
     pub path: PathBuf,
     pub reason: String,
     pub diff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_file_source: Option<String>,
     pub submitted_at: Option<u64>,
     /// Whether a person replaced the submitted contents with `ark edit`.
     pub edited: bool,
@@ -148,6 +151,7 @@ pub struct ProposalDetail {
 }
 
 pub struct TargetDetail {
+    pub exists: bool,
     pub body: String,
     pub proposals: Vec<TargetProposal>,
 }
@@ -158,6 +162,12 @@ pub struct TargetProposal {
     proposal: PendingProposal,
     stale: bool,
     ranges: Vec<OriginalRange>,
+    /// Proposals with the same base share original coordinates within this response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_group: Option<usize>,
+    /// Positions in the current file when the base has since changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_ranges: Option<Vec<OriginalRange>>,
 }
 
 /// Unified diff old-side coordinates without context. An insertion has length zero
@@ -182,6 +192,53 @@ impl OriginalRange {
                 }
             })
             .collect()
+    }
+
+    /// Project old-side diff coordinates onto the current source. A removed line
+    /// has no current position, and a replaced block points at its replacement.
+    fn project(ranges: &[Self], base: &str, current: &str) -> Vec<Self> {
+        let diff = TextDiff::from_lines(base, current);
+        let mut projected = Vec::new();
+        for range in ranges {
+            let start = range.start - usize::from(range.length != 0);
+            let end = start + range.length;
+            for op in diff.ops() {
+                let old = op.old_range();
+                let new = op.new_range();
+                if range.length == 0 {
+                    if old.start <= start && start <= old.end {
+                        let position = if op.tag() == DiffTag::Equal {
+                            new.start + start - old.start
+                        } else if start == old.start {
+                            new.start
+                        } else {
+                            new.end
+                        };
+                        projected.push(Self {
+                            start: position,
+                            length: 0,
+                        });
+                        break;
+                    }
+                } else {
+                    let left = old.start.max(start);
+                    let right = old.end.min(end);
+                    if left >= right || new.is_empty() {
+                        continue;
+                    }
+                    let span = if op.tag() == DiffTag::Equal {
+                        new.start + left - old.start..new.start + right - old.start
+                    } else {
+                        new
+                    };
+                    projected.push(Self {
+                        start: span.start + 1,
+                        length: span.len(),
+                    });
+                }
+            }
+        }
+        projected
     }
 }
 
@@ -562,9 +619,9 @@ impl Store {
             Some((directory, name)) => directory.read(name)?.map(|file| file.contents),
             None => None,
         };
-        let mut new_files_only = None;
+        let mut known_target = false;
         let pending = Self::submitted(store.as_ref(), Some(path), |id, proposal| {
-            new_files_only = Some(new_files_only.unwrap_or(true) && proposal.new_file);
+            known_target = true;
             let State::Submitted {
                 status: status @ (Status::Pending | Status::Applying),
                 submitted_at,
@@ -595,17 +652,27 @@ impl Store {
             Some((summary, stale, proposal.base, change.contents.clone()))
         })?;
         drop(store);
+        let exists = current.is_some();
         let body = match current {
             Some(bytes) => String::from_utf8(bytes)
                 .with_context(|| format!("{} is not UTF-8", path.display()))?,
-            None if new_files_only == Some(true) => String::new(),
+            None if known_target => String::new(),
             None => return Ok(None),
         };
+        let mut changed_bases = BTreeMap::new();
         let mut proposals: Vec<_> = pending
             .into_iter()
             .map(|(proposal, stale, base, contents)| {
                 let ranges = OriginalRange::between(&base, &contents);
+                let current_ranges = (exists && !proposal.new_file && body != base)
+                    .then(|| OriginalRange::project(&ranges, &base, &body));
+                let base_group = current_ranges.as_ref().map(|_| {
+                    let next = changed_bases.len();
+                    *changed_bases.entry(base).or_insert(next)
+                });
                 TargetProposal {
+                    base_group,
+                    current_ranges,
                     proposal,
                     stale,
                     ranges,
@@ -613,7 +680,11 @@ impl Store {
             })
             .collect();
         proposals.sort_by_key(|entry| entry.proposal.submitted_at);
-        Ok(Some(TargetDetail { body, proposals }))
+        Ok(Some(TargetDetail {
+            exists,
+            body,
+            proposals,
+        }))
     }
 
     pub fn show(&self, id: Uuid) -> Result<ProposalDetail> {
@@ -645,6 +716,7 @@ impl Store {
             path: proposal.path,
             reason: change.reason,
             diff,
+            new_file_source: proposal.new_file.then_some(change.contents),
             submitted_at,
             edited: change.edited_at.is_some(),
             new_file: proposal.new_file,
